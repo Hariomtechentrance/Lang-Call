@@ -1,18 +1,23 @@
 package com.techentrance.languageapp
 
-import android.content.Intent
 import android.os.Bundle
 import android.view.View
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
-import com.techentrance.languageapp.data.ChangePasswordRequest
+import com.google.firebase.auth.EmailAuthProvider
+import com.google.firebase.auth.FirebaseAuth
+import com.techentrance.languageapp.auth.AuthFlow
 import com.techentrance.languageapp.data.RetrofitClient
 import com.techentrance.languageapp.data.SessionManager
 import com.techentrance.languageapp.databinding.ActivityChangePasswordBinding
 import kotlinx.coroutines.launch
-import org.json.JSONObject
+import kotlinx.coroutines.tasks.await
 
+/**
+ * Change password for email accounts. Firebase checks the current password, sets the new one,
+ * and every other device is signed out of LangCall.
+ */
 class ChangePasswordActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityChangePasswordBinding
@@ -34,39 +39,35 @@ class ChangePasswordActivity : AppCompatActivity() {
         val newPass = binding.etNewPassword.text.toString()
         val confirm = binding.etConfirmPassword.text.toString()
 
-        if (current.isEmpty() || newPass.isEmpty() || confirm.isEmpty()) {
-            toast("Please fill all fields"); return
+        when {
+            current.isEmpty() || newPass.isEmpty() || confirm.isEmpty() -> return toast("Please fill all fields")
+            newPass.length < 8 -> return toast("New password must be at least 8 characters")
+            !newPass.any { it.isDigit() } || !newPass.any { it.isLetter() } ->
+                return toast("New password must contain letters and numbers")
+            newPass != confirm -> return toast("New passwords do not match")
+            current == newPass -> return toast("New password must be different from the current one")
         }
-        if (newPass.length < 8) {
-            toast("New password must be at least 8 characters"); return
-        }
-        if (!newPass.any { it.isDigit() }) {
-            toast("New password must contain at least one number"); return
-        }
-        if (newPass != confirm) {
-            toast("New passwords do not match"); return
-        }
-        if (current == newPass) {
-            toast("New password must be different from current password"); return
+
+        val user = FirebaseAuth.getInstance().currentUser
+        val email = user?.email
+        if (user == null || email == null) {
+            return toast("This account signs in with Google or a mobile number, so it has no password.")
         }
 
         setLoading(true)
         lifecycleScope.launch {
             try {
-                val resp = RetrofitClient.api.changePassword(
-                    session.bearerToken,
-                    ChangePasswordRequest(current, newPass),
-                )
-                if (resp.isSuccessful && resp.body() != null) {
-                    // Update token with the new one returned (all other sessions are revoked)
-                    session.token = resp.body()!!.new_token
-                    toast("Password changed successfully ✓")
-                    finish()
-                } else {
-                    toast(parseError(resp.errorBody()?.string()))
-                }
-            } catch (_: Exception) {
-                toast("Cannot connect to server")
+                user.reauthenticate(EmailAuthProvider.getCredential(email, current)).await()
+                user.updatePassword(newPass).await()
+                // Sign out every other device: revoke all LangCall sessions, then get a fresh one here
+                try { RetrofitClient.api.logout(session.bearerToken) } catch (_: Exception) {}
+                AuthFlow.refreshSession(this@ChangePasswordActivity)
+                toast("Password changed ✓ Other devices have been signed out.")
+                finish()
+            } catch (e: com.google.firebase.auth.FirebaseAuthInvalidCredentialsException) {
+                AuthFlow.showError(this@ChangePasswordActivity, "Current password is incorrect", "Couldn't change password")
+            } catch (e: Exception) {
+                AuthFlow.showError(this@ChangePasswordActivity, AuthFlow.friendly(e), "Couldn't change password")
             } finally {
                 setLoading(false)
             }
@@ -74,11 +75,6 @@ class ChangePasswordActivity : AppCompatActivity() {
     }
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-
-    private fun parseError(body: String?): String {
-        if (body.isNullOrEmpty()) return "Failed to change password"
-        return try { JSONObject(body).getString("detail") } catch (_: Exception) { body }
-    }
 
     private fun setLoading(loading: Boolean) {
         binding.btnChangePassword.isEnabled = !loading

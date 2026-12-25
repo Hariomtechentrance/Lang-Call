@@ -1,23 +1,70 @@
 plugins {
     id 'com.android.application'
     id 'org.jetbrains.kotlin.android'
-    id 'kotlin-kapt'
+    id 'com.google.devtools.ksp'
 }
+
+// Real Firebase project: put google-services.json (from the Firebase console) in this folder.
+// Without it, debug builds use a local demo project and the Firebase Auth emulator instead.
+def hasFirebaseConfig = file('google-services.json').exists()
+if (hasFirebaseConfig) {
+    apply plugin: 'com.google.gms.google-services'
+}
+
+// Release signing key, made once by scripts/build-release-apk.sh. Keep keystore.jks and
+// keystore.properties safe (both are git-ignored): app updates must be signed with the same key.
+def keystorePropsFile = rootProject.file('keystore.properties')
+def keystoreProps = new Properties()
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+
+// The server release builds talk to. Override with  -PserverUrl=https://your-service.onrender.com
+def serverUrl = (project.findProperty("serverUrl") ?: "https://lang-call.onrender.com").toString().replaceAll('/+$', '')
 
 android {
     namespace "com.techentrance.languageapp"
-    compileSdk 34
+    compileSdk 36
 
     defaultConfig {
         applicationId "com.techentrance.languageapp"
-        minSdk 23
+        minSdk 24   // Firebase Auth 25 needs Android 7.0+
         targetSdk 34
-        versionCode 1
-        versionName "1.0"
+        versionCode 2
+        versionName "1.1"
+        buildConfigField "boolean", "HAS_FIREBASE_CONFIG", hasFirebaseConfig.toString()
+        buildConfigField "String", "SERVER_URL", "\"${serverUrl}\""
+    }
+
+    signingConfigs {
+        if (keystorePropsFile.exists()) {
+            release {
+                storeFile rootProject.file(keystoreProps['storeFile'])
+                storePassword keystoreProps['storePassword']
+                keyAlias keystoreProps['keyAlias']
+                keyPassword keystoreProps['keyPassword']
+            }
+        }
     }
 
     buildTypes {
-        release { minifyEnabled false }
+        debug {
+            // Your computer, as the phone sees it: it runs the backend (port 8000) and the
+            // Firebase Auth emulator (port 9099). The Android emulator reaches it at 10.0.2.2.
+            // For a real phone on the same Wi-Fi, build with your computer's Wi-Fi address:
+            //     ./gradlew assembleDebug -PdevHost=192.168.1.238
+            def devHost = (project.findProperty("devHost") ?: "10.0.2.2").toString()
+            buildConfigField "String", "AUTH_EMULATOR_HOST", "\"${devHost}\""
+            buildConfigField "String", "DEV_SERVER", "\"http://${devHost}:8000\""
+        }
+        release {
+            minifyEnabled false
+            if (keystorePropsFile.exists()) {
+                signingConfig signingConfigs.release
+            }
+            buildConfigField "String", "AUTH_EMULATOR_HOST", '""'
+            buildConfigField "String", "DEV_SERVER", '""'
+        }
     }
 
     compileOptions {
@@ -57,11 +104,21 @@ dependencies {
     implementation 'androidx.recyclerview:recyclerview:1.3.2'
 
     // Room — local database for call transcripts
-    def room_version = "2.6.1"
+    def room_version = "2.7.1"
     implementation "androidx.room:room-runtime:$room_version"
     implementation "androidx.room:room-ktx:$room_version"
-    kapt "androidx.room:room-compiler:$room_version"
+    ksp "androidx.room:room-compiler:$room_version"
 
     // ViewPager2 — for onboarding slides
     implementation 'androidx.viewpager2:viewpager2:1.1.0'
+
+    // Firebase Authentication — email/password, Google and mobile-number (SMS OTP) sign-in
+    implementation platform('com.google.firebase:firebase-bom:34.19.0')
+    implementation 'com.google.firebase:firebase-auth'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.0'
+
+    // "Continue with Google" via Android Credential Manager
+    implementation 'androidx.credentials:credentials:1.6.0'
+    implementation 'androidx.credentials:credentials-play-services-auth:1.6.0'
+    implementation 'com.google.android.libraries.identity.googleid:googleid:1.1.1'
 }

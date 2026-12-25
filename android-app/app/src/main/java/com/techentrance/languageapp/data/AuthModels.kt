@@ -17,6 +17,23 @@ data class UpdateProfileRequest(
     val preferred_language: String? = null,
     val phone: String? = null,
     val fcm_token: String? = null,
+    val name: String? = null,
+)
+
+/** Sent to POST /auth/firebase after any Firebase sign-in (email, Google, mobile OTP). */
+data class FirebaseLoginRequest(
+    val id_token: String,
+    val name: String? = null,
+    val preferred_language: String? = null,
+)
+
+data class FirebaseLoginResponse(
+    val access_token: String,
+    val token_type: String,
+    val user: UserResponse,
+    val is_new_user: Boolean = false,
+    val needs_profile: Boolean = false,
+    val needs_phone: Boolean = false,
 )
 
 data class InitiateCallRequest(
@@ -27,10 +44,12 @@ data class InitiateCallRequest(
 data class UserResponse(
     val id: Int,
     val name: String,
-    val email: String,
+    val email: String?,                 // null for mobile-number-only accounts
     val phone: String?,
     val preferred_language: String,
     val created_at: String,
+    val phone_verified: Boolean = false,
+    val auth_provider: String = "legacy",   // legacy | password | google.com | phone
 )
 
 data class TokenResponse(
@@ -66,6 +85,7 @@ data class CallRecordRequest(
     val caller_language: String,
     val callee_language: String,
     val duration_seconds: Int = 0,
+    val status: String = "completed",
 )
 
 data class CallHistoryItem(
@@ -78,6 +98,7 @@ data class CallHistoryItem(
     val duration_seconds: Int,
     val status: String = "completed",   // completed | missed | timeout
     val started_at: String,
+    val other_phone: String? = null,
 )
 
 data class CallHistoryResponse(
@@ -101,9 +122,17 @@ data class BlockedUsersResponse(
 val INDIAN_LANGUAGES = listOf(
     "hindi", "kannada", "tamil", "telugu", "bengali",
     "marathi", "gujarati", "malayalam", "punjabi",
-    "odia", "urdu", "assamese", "nepali", "sindhi",
-    "maithili", "konkani", "sanskrit",
+    "urdu", "nepali",
+    // coming soon (kept last so they sit together at the bottom of the picker)
+    "odia", "assamese", "sindhi", "maithili", "konkani", "sanskrit",
 )
+
+/**
+ * Not usable in calls yet: the speech recognition we use can't understand them (it turns the
+ * speech into English nonsense). Shown greyed out with "(coming soon)"; the server refuses them
+ * too. Same list as COMING_SOON in backend/languages.py.
+ */
+val COMING_SOON_LANGUAGES = setOf("odia", "assamese", "maithili", "konkani", "sindhi", "sanskrit")
 
 val LANGUAGE_LABELS = mapOf(
     "hindi"     to "Hindi — हिन्दी",

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  DEBUG BUILDS ONLY. This replaces src/main/res/xml/network_security_config.xml in debug builds.
+
+  The local demo server on your computer speaks plain HTTP, at whatever Wi-Fi address your
+  computer has today (e.g. 192.168.1.238), so debug builds allow plain HTTP to any host.
+  Release builds keep the strict HTTPS-only config.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system"/>
+        </trust-anchors>
+    </base-config>
+</network-security-config>

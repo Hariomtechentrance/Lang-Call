@@ -11,6 +11,10 @@ interface ApiService {
     @POST("auth/login")
     suspend fun login(@Body body: LoginRequest): Response<TokenResponse>
 
+    /** Exchange a Firebase ID token for a LangCall session (also saves a newly verified phone). */
+    @POST("auth/firebase")
+    suspend fun firebaseLogin(@Body body: FirebaseLoginRequest): Response<FirebaseLoginResponse>
+
     @GET("users/me")
     suspend fun getMe(@Header("Authorization") token: String): Response<UserResponse>
 

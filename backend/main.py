@@ -17,10 +17,10 @@ WebSocket:
 """
 import asyncio
 import base64
-import hashlib
 import json
 import logging
-import re
+import os
+import secrets
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -33,60 +33,103 @@ from sqlalchemy.orm import Session
 
 import models
 import schemas
-from auth import (create_token, decode_token_user_id, get_current_user,
+import firebase_service
+from auth import (create_token, get_current_user, user_from_token,
                    hash_password, verify_password, validate_password_strength,
                    MAX_LOGIN_ATTEMPTS, LOCKOUT_MINUTES)
-from database import Base, engine, get_db
-from languages import LANGUAGE_NAMES, is_valid
+from database import Base, SessionLocal, engine, get_db
+from languages import AVAILABLE_LANGUAGES, COMING_SOON, LANGUAGES, is_available, is_valid, unavailable_message
+from phone_utils import to_e164
 from stt_service import transcribe_audio
-from translate_service import translate_text
+from translate_service import translate_text, warm_up
 from tts_service import synthesize_speech
+from vad import UtteranceSegmenter
 
 load_dotenv()
-logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+# force=True: auth.py may already have logged a warning at import time, which would otherwise
+# lock the root logger at WARNING and silently hide every INFO line (logins, migrations, calls)
+logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s", force=True)
 logger = logging.getLogger(__name__)
 
 Base.metadata.create_all(bind=engine)
 
 
 def run_migrations():
-    """Add any missing columns to existing tables — works for both SQLite and PostgreSQL."""
+    """Bring an existing database up to the current schema — works for SQLite and PostgreSQL."""
     from sqlalchemy import inspect, text
     inspector = inspect(engine)
-    if "users" not in inspector.get_table_names():
-        return  # Fresh DB — create_all already created everything correctly
     existing = {col["name"] for col in inspector.get_columns("users")}
     additions = []
-    if "phone" not in existing:
-        additions.append("ALTER TABLE users ADD COLUMN phone VARCHAR")
-    if "fcm_token" not in existing:
-        additions.append("ALTER TABLE users ADD COLUMN fcm_token VARCHAR")
-    if "is_online" not in existing:
-        additions.append("ALTER TABLE users ADD COLUMN is_online BOOLEAN DEFAULT FALSE")
-    if "token_version" not in existing:
-        additions.append("ALTER TABLE users ADD COLUMN token_version INTEGER DEFAULT 0")
-    if "failed_login_attempts" not in existing:
-        additions.append("ALTER TABLE users ADD COLUMN failed_login_attempts INTEGER DEFAULT 0")
-    if "locked_until" not in existing:
-        additions.append("ALTER TABLE users ADD COLUMN locked_until TIMESTAMP WITH TIME ZONE")
-    if additions:
-        pass  # handled below
+    for col, ddl in [
+        ("phone", "VARCHAR"),
+        ("fcm_token", "VARCHAR"),
+        ("is_online", "BOOLEAN DEFAULT FALSE"),
+        ("token_version", "INTEGER DEFAULT 0"),
+        ("failed_login_attempts", "INTEGER DEFAULT 0"),
+        ("locked_until", "TIMESTAMP WITH TIME ZONE"),
+        ("phone_verified", "BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("firebase_uid", "VARCHAR"),
+        ("auth_provider", "VARCHAR NOT NULL DEFAULT 'legacy'"),
+    ]:
+        if col not in existing:
+            additions.append(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
 
-    # call_records: add status column if missing
     if "call_records" in inspector.get_table_names():
         cr_cols = {col["name"] for col in inspector.get_columns("call_records")}
         if "status" not in cr_cols:
             additions.append("ALTER TABLE call_records ADD COLUMN status VARCHAR DEFAULT 'completed'")
 
-    if additions:
-        with engine.connect() as conn:
-            for sql in additions:
-                conn.execute(text(sql))
-                logger.info(f"Migration: {sql}")
-            conn.commit()
+    with engine.connect() as conn:
+        for sql in additions:
+            conn.execute(text(sql))
+            logger.info(f"Migration: {sql}")
+
+        # email and password_hash became optional (phone-only / Google-only accounts)
+        if engine.dialect.name == "sqlite":
+            cols = conn.execute(text("PRAGMA table_info(users)")).fetchall()  # cid,name,type,notnull,…
+            notnull = {c[1]: c[3] for c in cols}
+            if notnull.get("email") or notnull.get("password_hash"):
+                # SQLite cannot drop NOT NULL in place: rebuild the table and copy the rows
+                old_cols = [c[1] for c in cols]
+                conn.execute(text("ALTER TABLE users RENAME TO users_old"))
+                for (idx,) in conn.execute(text(
+                        "SELECT name FROM sqlite_master WHERE type='index' "
+                        "AND tbl_name='users_old' AND sql IS NOT NULL")).fetchall():
+                    conn.execute(text(f'DROP INDEX "{idx}"'))
+                models.User.__table__.create(bind=conn)
+                common = ", ".join(c.name for c in models.User.__table__.columns if c.name in old_cols)
+                conn.execute(text(f"INSERT INTO users ({common}) SELECT {common} FROM users_old"))
+                conn.execute(text("DROP TABLE users_old"))
+                logger.info("Migration: users.email / users.password_hash now nullable (table rebuilt)")
+        else:
+            for col in ("email", "password_hash"):
+                conn.execute(text(f"ALTER TABLE users ALTER COLUMN {col} DROP NOT NULL"))
+        conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_firebase_uid ON users (firebase_uid)"))
+
+        # Store every phone number in E.164 so lookups match verified Firebase numbers
+        taken = {p for (p,) in conn.execute(text(
+            "SELECT phone FROM users WHERE phone LIKE '+%'")).fetchall()}
+        for uid, phone in conn.execute(text(
+                "SELECT id, phone FROM users WHERE phone IS NOT NULL AND phone NOT LIKE '+%'")).fetchall():
+            e164 = to_e164(phone)
+            if e164 and e164 not in taken:
+                conn.execute(text("UPDATE users SET phone = :p WHERE id = :i"), {"p": e164, "i": uid})
+                taken.add(e164)
+        for bid, phone in conn.execute(text(
+                "SELECT id, blocked_phone FROM blocked_users WHERE blocked_phone NOT LIKE '+%'")).fetchall():
+            e164 = to_e164(phone)
+            if e164:
+                conn.execute(text("UPDATE blocked_users SET blocked_phone = :p WHERE id = :i"),
+                             {"p": e164, "i": bid})
+        conn.commit()
 
 
 run_migrations()
+
+# Old email+password endpoints (/auth/register, /auth/login, /auth/change-password) are kept so
+# app versions already installed keep working. Set ALLOW_LEGACY_PASSWORD_AUTH=false once every
+# user has the Firebase-login version of the app.
+ALLOW_LEGACY_PASSWORD_AUTH = os.getenv("ALLOW_LEGACY_PASSWORD_AUTH", "true").lower() != "false"
 
 app = FastAPI(title="LangCall API", version="2.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -101,22 +144,23 @@ notify_sockets: Dict[int, WebSocket] = {}
 
 # ───────────────────────── HELPERS ─────────────────────────
 
-_PHONE_RE = re.compile(r"^\+?[0-9]{7,15}$")
-
 def normalize_phone(raw: str) -> str:
-    """Strip spaces/dashes and validate basic format.  Raises 400 on bad input."""
-    clean = re.sub(r"[\s\-\(\)]", "", raw.strip())
-    if not _PHONE_RE.match(clean):
-        raise HTTPException(400, "Invalid phone number format (digits only, 7-15 chars, optional leading +)")
-    return clean
+    """Return the number in E.164 (+919876543210). Raises 400 on bad input."""
+    e164 = to_e164(raw)
+    if not e164:
+        raise HTTPException(400, "Invalid phone number. Use a 10-digit Indian mobile number "
+                                 "or the full number with country code, e.g. +919876543210")
+    return e164
 
 
-def make_room_id(phone_a: str, phone_b: str) -> str:
-    """Deterministic room ID from two phone numbers + timestamp shard."""
-    phones = sorted([phone_a.strip(), phone_b.strip()])
-    shard = str(int(time.time()) // 120)          # changes every 2 min so old calls don't conflict
-    h = hashlib.md5(f"{phones[0]}_{phones[1]}_{shard}".encode()).hexdigest()[:10]
-    return f"call_{h}"
+def require_legacy_auth():
+    if not ALLOW_LEGACY_PASSWORD_AUTH:
+        raise HTTPException(410, "Please update the app: sign in with email, Google or mobile number.")
+
+
+def make_room_id() -> str:
+    """Unguessable room id. Who may join is checked against pending_calls, not the name."""
+    return f"call_{secrets.token_hex(12)}"
 
 
 async def push_notification(user_id: int, payload: dict):
@@ -132,8 +176,12 @@ async def push_notification(user_id: int, payload: dict):
 
 @app.post("/auth/register", response_model=schemas.TokenResponse, status_code=201)
 def register(payload: schemas.UserRegister, db: Session = Depends(get_db)):
+    """Legacy email+password registration (old app versions). New app uses POST /auth/firebase."""
+    require_legacy_auth()
     # Server-side validation (cannot be bypassed by skipping the app)
     validate_password_strength(payload.password)
+    if not is_available(payload.preferred_language):
+        raise HTTPException(400, unavailable_message(payload.preferred_language))
 
     # Normalise email to lowercase
     email = payload.email.strip().lower()
@@ -168,8 +216,13 @@ def register(payload: schemas.UserRegister, db: Session = Depends(get_db)):
 
 @app.post("/auth/login", response_model=schemas.TokenResponse)
 def login(payload: schemas.UserLogin, db: Session = Depends(get_db)):
+    """Legacy email+password login (old app versions). New app uses POST /auth/firebase."""
+    require_legacy_auth()
     email = payload.email.strip().lower()
     user = db.query(models.User).filter(models.User.email == email).first()
+    if user and not user.password_hash:
+        raise HTTPException(400, "This account signs in with Google, mobile OTP or the new email login. "
+                                 "Please update the app.")
 
     # ── Account lockout check ────────────────────────────────────────────────
     if user and user.locked_until:
@@ -216,6 +269,98 @@ def login(payload: schemas.UserLogin, db: Session = Depends(get_db)):
     )
 
 
+@app.post("/auth/firebase", response_model=schemas.FirebaseLoginResponse)
+def firebase_login(payload: schemas.FirebaseLoginRequest, db: Session = Depends(get_db)):
+    """Exchange a Firebase ID token (email, Google or phone-OTP sign-in) for a LangCall session.
+
+    Also used to attach a mobile number: after the app verifies a number with OTP and links it
+    to the signed-in Firebase user, it calls this again and the verified number is saved.
+    """
+    try:
+        ident = firebase_service.verify_id_token(payload.id_token)
+    except firebase_service.FirebaseNotConfigured:
+        raise HTTPException(503, "Sign-in is not configured on the server yet (FIREBASE_PROJECT_ID).")
+    except firebase_service.InvalidFirebaseToken as e:
+        logger.info(f"Rejected Firebase token: {e}")
+        raise HTTPException(401, "Sign-in expired or invalid. Please sign in again.")
+
+    # Email+password sign-ups must prove they own the address before using LangCall,
+    # otherwise anyone could register with someone else's email.
+    if ident.provider == "password" and not ident.email_verified:
+        raise HTTPException(403, "Please verify your email first — open the link we emailed you, then sign in.")
+
+    email = ident.email.strip().lower() if (ident.email and ident.email_verified) else None
+    user = db.query(models.User).filter(models.User.firebase_uid == ident.uid).first()
+    is_new = False
+
+    def _link_existing(existing: models.User):
+        """Attach this Firebase identity to an existing account and close the old password door."""
+        if existing.firebase_uid and existing.firebase_uid != ident.uid:
+            raise HTTPException(409, "This account is already linked to a different sign-in. "
+                                     "Please sign in the way you did before.")
+        existing.firebase_uid = ident.uid
+        if existing.password_hash:          # legacy account migrating to Firebase
+            existing.password_hash = None
+            existing.token_version = (existing.token_version or 0) + 1   # log out old sessions
+            existing.auth_provider = ident.provider
+            logger.info(f"Legacy account {existing.id} linked to Firebase ({ident.provider})")
+        return existing
+
+    if user is None and email:
+        existing = db.query(models.User).filter(models.User.email == email).first()
+        if existing:
+            user = _link_existing(existing)
+    if user is None and ident.phone:
+        existing = db.query(models.User).filter(models.User.phone == ident.phone).first()
+        if existing and (existing.firebase_uid is None):
+            user = _link_existing(existing)
+
+    if user is None:
+        language = payload.preferred_language if (payload.preferred_language and is_available(payload.preferred_language)) else None
+        name = (payload.name or ident.name or "").strip()
+        user = models.User(
+            name=name or "LangCall user",
+            email=email,
+            firebase_uid=ident.uid,
+            auth_provider=ident.provider,
+            password_hash=None,
+            preferred_language=language or "hindi",
+            token_version=0,
+            failed_login_attempts=0,
+            phone_verified=False,
+        )
+        db.add(user)
+        is_new = True
+
+    # Keep a verified email if we didn't have one yet
+    if email and not user.email:
+        if not db.query(models.User).filter(models.User.email == email, models.User.id != user.id).first():
+            user.email = email
+
+    # A number proven by SMS OTP always wins: if anyone else holds it (unverified claim,
+    # or a recycled number) it is taken away from them.
+    if ident.phone and (user.phone != ident.phone or not user.phone_verified):
+        for other in db.query(models.User).filter(models.User.phone == ident.phone,
+                                                  models.User.id != user.id).all():
+            logger.info(f"Phone {ident.phone[:4]}… moved from user {other.id} to verified owner")
+            other.phone = None
+            other.phone_verified = False
+        db.flush()
+        user.phone = ident.phone
+        user.phone_verified = True
+
+    db.commit()
+    db.refresh(user)
+    logger.info(f"Firebase login: user id={user.id} provider={ident.provider} new={is_new}")
+    return schemas.FirebaseLoginResponse(
+        access_token=create_token(user.id, user.token_version or 0),
+        user=schemas.UserResponse.model_validate(user),
+        is_new_user=is_new,
+        needs_profile=is_new and not (payload.name and payload.preferred_language),
+        needs_phone=not user.phone_verified,
+    )
+
+
 @app.post("/auth/logout")
 def logout(
     current_user: models.User = Depends(get_current_user),
@@ -236,6 +381,11 @@ def change_password(
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    require_legacy_auth()
+    if not current_user.password_hash:
+        # Firebase accounts change their password through Firebase ("Forgot password" email)
+        raise HTTPException(400, "Your password is managed by your sign-in provider. "
+                                 "Use 'Forgot password' on the login screen to change it.")
     if not verify_password(payload.current_password, current_user.password_hash):
         raise HTTPException(400, "Current password is incorrect")
     current_user.password_hash = hash_password(payload.new_password)
@@ -262,16 +412,26 @@ def update_profile(
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if payload.preferred_language and not is_valid(payload.preferred_language):
-        raise HTTPException(400, f"Unsupported language. Supported: {LANGUAGE_NAMES}")
+    if payload.preferred_language and not is_available(payload.preferred_language):
+        raise HTTPException(400, unavailable_message(payload.preferred_language))
     if payload.preferred_language:
         current_user.preferred_language = payload.preferred_language
+    if payload.name is not None:
+        name = payload.name.strip()
+        if not (2 <= len(name) <= 60):
+            raise HTTPException(400, "Name must be 2-60 characters")
+        current_user.name = name
     if payload.phone:
+        if current_user.auth_provider != "legacy":
+            # Calls are routed by phone number, so a number must be proven with an SMS OTP
+            raise HTTPException(400, "To add or change your mobile number, verify it with the OTP we send you.")
+        # Old app versions (no OTP support yet) may still set an unverified number
         clean_phone = normalize_phone(payload.phone)
         existing = db.query(models.User).filter(models.User.phone == clean_phone).first()
         if existing and existing.id != current_user.id:
             raise HTTPException(400, "Phone already in use")
         current_user.phone = clean_phone
+        current_user.phone_verified = False
     if payload.fcm_token:
         current_user.fcm_token = payload.fcm_token
     db.commit()
@@ -285,7 +445,7 @@ def find_by_phone(
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    user = db.query(models.User).filter(models.User.phone == phone).first()
+    user = db.query(models.User).filter(models.User.phone == normalize_phone(phone)).first()
     if not user:
         raise HTTPException(404, "No LangCall user found with that phone number")
     return user
@@ -339,8 +499,10 @@ def get_blocked(
 
 @app.get("/languages")
 def get_languages():
-    from languages import LANGUAGES
-    return {"languages": {k: v["label"] for k, v in LANGUAGES.items()}}
+    return {
+        "languages": {k: LANGUAGES[k]["label"] for k in AVAILABLE_LANGUAGES},
+        "coming_soon": {k: LANGUAGES[k]["label"] for k in LANGUAGES if k in COMING_SOON},
+    }
 
 
 # ───────────────────────── CALL ─────────────────────────
@@ -351,7 +513,10 @@ async def initiate_call(
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    callee = db.query(models.User).filter(models.User.phone == payload.callee_phone).first()
+    if not is_available(payload.caller_language):
+        raise HTTPException(400, unavailable_message(payload.caller_language))
+    callee_phone = normalize_phone(payload.callee_phone)
+    callee = db.query(models.User).filter(models.User.phone == callee_phone).first()
     if not callee:
         raise HTTPException(404, "No LangCall user found with that phone number")
     if callee.id == current_user.id:
@@ -367,8 +532,7 @@ async def initiate_call(
         if blocked:
             raise HTTPException(404, "No LangCall user found with that phone number")
 
-    caller_phone = current_user.phone or str(current_user.id)
-    room_id = make_room_id(caller_phone, payload.callee_phone)
+    room_id = make_room_id()
 
     pending = models.PendingCall(
         room_id=room_id,
@@ -427,7 +591,13 @@ def save_call_record(
     db: Session = Depends(get_db),
 ):
     """Called by the client when a call ends to log it in history."""
-    from datetime import datetime, timezone
+    # Only someone who was actually on this call may log it, and only with its real participants
+    call = db.query(models.PendingCall).filter(models.PendingCall.room_id == payload.room_id).first()
+    if (not call or current_user.id not in (call.caller_id, call.callee_id)
+            or {payload.caller_id, payload.callee_id} != {call.caller_id, call.callee_id}):
+        raise HTTPException(403, "You can only save calls you took part in")
+    if db.query(models.CallRecord).filter(models.CallRecord.room_id == payload.room_id).first():
+        return {"status": "already saved"}   # both sides report the same call
     record = models.CallRecord(
         room_id=payload.room_id,
         caller_id=payload.caller_id,
@@ -464,6 +634,8 @@ def get_call_history(
     result = []
     for r in records:
         is_caller = r.caller_id == current_user.id
+        other_id = r.callee_id if is_caller else r.caller_id
+        other_user = db.query(models.User).filter(models.User.id == other_id).first()
         result.append({
             "id": r.id,
             "room_id": r.room_id,
@@ -474,6 +646,7 @@ def get_call_history(
             "duration_seconds": r.duration_seconds,
             "status": r.status or "completed",
             "started_at": r.started_at.isoformat() if r.started_at else "",
+            "other_phone": other_user.phone if other_user else None,
         })
     return {"history": result}
 
@@ -503,8 +676,10 @@ async def notify_ws(
     token: Optional[str] = Query(default=None),
 ):
     """Persistent connection for incoming call notifications (no room needed)."""
-    user_id = decode_token_user_id(token) if token else None
-    if user_id is None:
+    with SessionLocal() as db:
+        user = user_from_token(token, db)
+        user_id = user.id if user else None
+    if user_id is None:   # bad, expired, or revoked (logged-out) token
         await websocket.close(code=4001)
         return
 
@@ -532,23 +707,46 @@ def opposite_language(room: dict, slot: str) -> str:
     return room.get(f"lang_{other}", "hindi")
 
 
-async def run_pipeline(audio_bytes: bytes, speaker_lang: str, target_lang: str, target_ws: WebSocket):
+async def _send(ws: Optional[WebSocket], payload: dict):
+    if ws is None:
+        return
+    try:
+        await ws.send_text(json.dumps(payload))
+    except Exception:
+        pass   # that person just left; nothing to do
+
+
+async def run_pipeline(audio_bytes: bytes, speaker_lang: str, target_lang: str, target_ws: WebSocket,
+                       speaker_ws: Optional[WebSocket] = None):
+    """One finished sentence: speech → text → translated text → speech for the listener."""
     loop = asyncio.get_event_loop()
+    t0 = time.monotonic()
     transcript = await loop.run_in_executor(executor, transcribe_audio, audio_bytes, speaker_lang)
+    t_stt = time.monotonic()
     if not transcript:
+        # Nothing recognisable (noise, or a word too short): let the speaker know it was missed
+        await _send(speaker_ws, {"type": "you_said", "original": "", "translated": ""})
         return
     translated = await loop.run_in_executor(executor, translate_text, transcript, speaker_lang, target_lang)
-    audio_out = await loop.run_in_executor(executor, synthesize_speech, translated, target_lang)
-    payload = {
-        "type": "audio",
-        "original": transcript,
-        "translated": translated,
-        "audio_b64": base64.b64encode(audio_out).decode() if audio_out else "",
-    }
-    try:
-        await target_ws.send_text(json.dumps(payload))
-    except Exception:
-        pass
+    t_tr = time.monotonic()
+    if translated is None:
+        # Never read the untranslated sentence aloud in the listener's voice — show it instead
+        payload = {"type": "audio", "original": transcript, "translated": "",
+                   "audio_b64": "", "error": "translation_unavailable"}
+    else:
+        audio_out = await loop.run_in_executor(executor, synthesize_speech, translated, target_lang)
+        payload = {
+            "type": "audio",
+            "original": transcript,
+            "translated": translated,
+            "audio_b64": base64.b64encode(audio_out).decode() if audio_out else "",
+        }
+    logger.info(
+        f"[PIPELINE] {speaker_lang}→{target_lang} {len(audio_bytes) / 32000:.1f}s audio: "
+        f"stt {t_stt - t0:.2f}s, translate {t_tr - t_stt:.2f}s, tts {time.monotonic() - t_tr:.2f}s"
+    )
+    await _send(target_ws, payload)
+    await _send(speaker_ws, {"type": "you_said", "original": transcript, "translated": payload["translated"]})
 
 
 @app.websocket("/ws/{room_id}")
@@ -557,9 +755,20 @@ async def ws_call(
     room_id: str,
     token: Optional[str] = Query(default=None),
 ):
-    user_id = decode_token_user_id(token) if token else None
+    with SessionLocal() as db:
+        user = user_from_token(token, db)
+        user_id = user.id if user else None
+        default_lang = user.preferred_language if user else "hindi"
+        # Only the caller and callee of this call may enter its room
+        is_participant = user_id is not None and db.query(models.PendingCall).filter(
+            models.PendingCall.room_id == room_id,
+            (models.PendingCall.caller_id == user_id) | (models.PendingCall.callee_id == user_id),
+        ).first() is not None
     if user_id is None:
         await websocket.close(code=4001)
+        return
+    if not is_participant:
+        await websocket.close(code=4003)
         return
 
     await websocket.accept()
@@ -567,7 +776,7 @@ async def ws_call(
     try:
         init_raw = await asyncio.wait_for(websocket.receive_text(), timeout=10)
         init = json.loads(init_raw)
-        language = init.get("language", "hindi")
+        language = init.get("language") if is_valid(init.get("language", "")) else default_lang
     except Exception:
         await websocket.close(code=4002)
         return
@@ -576,17 +785,29 @@ async def ws_call(
         rooms[room_id] = {}
     room = rooms[room_id]
 
-    if "user_a" not in room:
-        slot, other_slot = "user_a", "user_b"
+    own_slot = next((s for s in ("user_a", "user_b") if room.get(f"uid_{s}") == user_id), None)
+    if own_slot:
+        # Same person reconnecting (network drop): take their seat back, drop the stale socket
+        slot = own_slot
+        stale = room.get(slot)
+        if stale is not None:
+            try:
+                await stale.close()
+            except Exception:
+                pass
+    elif "user_a" not in room:
+        slot = "user_a"
     elif "user_b" not in room:
-        slot, other_slot = "user_b", "user_a"
+        slot = "user_b"
     else:
         await websocket.send_text(json.dumps({"type": "error", "msg": "Room is full"}))
         await websocket.close()
         return
+    other_slot = "user_b" if slot == "user_a" else "user_a"
 
     room[slot] = websocket
     room[f"lang_{slot}"] = language
+    room[f"uid_{slot}"] = user_id
     logger.info(f"Room {room_id}: {slot} joined ({language})")
     await websocket.send_text(json.dumps({"type": "joined", "slot": slot, "language": language}))
 
@@ -612,22 +833,58 @@ async def ws_call(
                     pass
         asyncio.create_task(_timeout_watcher())
 
+    # The phone streams audio continuously; translate whole sentences, one at a time and in
+    # order, so the listener hears them in the order they were said
+    segmenter = UtteranceSegmenter()
+    sentences: asyncio.Queue = asyncio.Queue()
+
+    async def _translate_in_order():
+        while True:
+            utterance = await sentences.get()
+            current = rooms.get(room_id, {})
+            other_ws: Optional[WebSocket] = current.get(other_slot)
+            if other_ws is None:
+                continue   # the other person left: nobody to translate for
+            try:
+                await run_pipeline(utterance, language, current.get(f"lang_{other_slot}", "hindi"),
+                                   other_ws, speaker_ws=websocket)
+            except Exception as e:
+                logger.error(f"Room {room_id}: pipeline failed ({type(e).__name__}: {e})")
+
+    worker = asyncio.create_task(_translate_in_order())
+    hung_up = False
+
     try:
         while True:
             audio_bytes = await websocket.receive_bytes()
             room = rooms.get(room_id, {})
             other_ws: Optional[WebSocket] = room.get(other_slot)
             if other_ws is None:
-                continue
-            target_lang = room.get(f"lang_{other_slot}", "hindi")
-            asyncio.create_task(run_pipeline(audio_bytes, language, target_lang, other_ws))
-    except WebSocketDisconnect:
-        logger.info(f"Room {room_id}: {slot} disconnected")
+                continue   # nobody to talk to yet (still ringing)
+            was_speaking = segmenter.in_speech
+            for utterance in segmenter.feed(audio_bytes):
+                sentences.put_nowait(utterance)
+            if segmenter.in_speech and not was_speaking:
+                # Tell the listener a sentence is on its way, so the pause doesn't feel dead
+                await _send(other_ws, {"type": "peer_speaking"})
+                asyncio.get_event_loop().run_in_executor(executor, warm_up)
+    except WebSocketDisconnect as e:
+        # 1000 = closed normally (End call), 1001 = app closed. Anything else is a network drop:
+        # that person may reconnect within seconds, so the call stays up for the other side.
+        hung_up = e.code in (1000, 1001)
+        logger.info(f"Room {room_id}: {slot} disconnected (code {e.code})")
+    except Exception as e:   # socket closed because the same user reconnected, etc.
+        logger.info(f"Room {room_id}: {slot} connection ended ({type(e).__name__})")
     finally:
-        if room_id in rooms:
-            rooms[room_id].pop(slot, None)
-            rooms[room_id].pop(f"lang_{slot}", None)
-            if not rooms[room_id]:
+        worker.cancel()
+        r = rooms.get(room_id)
+        # Only clear the seat if it is still ours (a reconnect may have taken it over)
+        if r is not None and r.get(slot) is websocket:
+            for key in (slot, f"lang_{slot}", f"uid_{slot}"):
+                r.pop(key, None)
+            if hung_up:
+                await _send(r.get(other_slot), {"type": "peer_left"})
+            if not any(k in r for k in ("user_a", "user_b")):
                 del rooms[room_id]
 
 

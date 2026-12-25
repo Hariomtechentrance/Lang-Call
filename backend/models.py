@@ -8,9 +8,16 @@ class User(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String, nullable=False)
-    email = Column(String, unique=True, index=True, nullable=False)
+    # email is optional: users who sign in with only a mobile number have none
+    email = Column(String, unique=True, index=True, nullable=True)
+    # phone is stored in E.164 (+919876543210) and is only ever set from a number
+    # verified by SMS OTP (Firebase), so nobody can claim someone else's number
     phone = Column(String, unique=True, index=True, nullable=True)
-    password_hash = Column(String, nullable=False)
+    phone_verified = Column(Boolean, default=False, nullable=False)
+    # Firebase account this user signs in with (null for legacy email/password accounts)
+    firebase_uid = Column(String, unique=True, index=True, nullable=True)
+    auth_provider = Column(String, default="legacy", nullable=False)  # legacy|password|google.com|phone
+    password_hash = Column(String, nullable=True)  # only legacy accounts have a local password
     preferred_language = Column(String, default="hindi")
     fcm_token = Column(String, nullable=True)
     is_online = Column(Boolean, default=False)

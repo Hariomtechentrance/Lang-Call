@@ -17,6 +17,9 @@ import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.textfield.TextInputEditText
+import com.google.firebase.auth.FirebaseAuth
+import com.techentrance.languageapp.auth.AuthFlow
+import com.techentrance.languageapp.auth.FirebaseSetup
 import com.techentrance.languageapp.data.*
 import com.techentrance.languageapp.databinding.ActivityHomeBinding
 import kotlinx.coroutines.flow.launchIn
@@ -71,6 +74,17 @@ class HomeActivity : AppCompatActivity() {
         session = SessionManager(this)
         connectivity = ConnectivityObserver(this)
 
+        if (session.isLoggedIn && (session.authProvider == "legacy" || FirebaseAuth.getInstance().currentUser == null)) {
+            // Signed in with the old email/password login: move them to the new secure login
+            lifecycleScope.launch {
+                AuthFlow.signOut(this@HomeActivity)
+                AuthFlow.goToLogin(this@HomeActivity,
+                    "We've upgraded sign-in. Please sign in again with Google, your mobile number, or email.\n\n" +
+                    "Had an email account before? Tap 'Create an account' with the same email — your call history is kept.")
+            }
+            return
+        }
+
         populateUI()
         refreshProfileFromServer()
         requestNotifPermissionThenStartService()
@@ -85,9 +99,29 @@ class HomeActivity : AppCompatActivity() {
         binding.btnSettings.setOnClickListener { showServerUrlDialog() }
         binding.btnDarkMode.setOnClickListener { toggleDarkMode() }
         binding.btnCallHistory.setOnClickListener { startActivity(Intent(this, CallHistoryActivity::class.java)) }
+        binding.btnProfile.setOnClickListener { startActivity(Intent(this, ProfileActivity::class.java)) }
         binding.btnInviteFriend.setOnClickListener { inviteFriend() }
         binding.btnChangePassword.setOnClickListener { startActivity(Intent(this, ChangePasswordActivity::class.java)) }
+        // Google and mobile-OTP accounts have no LangCall password to change
+        binding.btnChangePassword.visibility = if (session.authProvider == "password") View.VISIBLE else View.GONE
         binding.btnLogout.setOnClickListener { confirmLogout() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Coming back from phone verification / profile: show the latest number
+        if (::binding.isInitialized && session.isLoggedIn) showPhone(session.userPhone)
+    }
+
+    private fun showPhone(phone: String?) {
+        val verified = phone != null && session.phoneVerified
+        binding.tvUserPhone.text = when {
+            phone == null -> "No mobile number yet — verify it below so people can call you"
+            verified -> "📱 $phone ✓ verified"
+            else -> "📱 $phone (not verified yet)"
+        }
+        phone?.let { binding.etMyPhone.setText(it) }
+        binding.btnSavePhone.text = if (verified) "Change mobile number" else "Verify mobile number (OTP)"
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -120,7 +154,7 @@ class HomeActivity : AppCompatActivity() {
     private fun populateUI() {
         val name = session.userName ?: "User"
         binding.tvUserName.text = "Hi, $name 👋"
-        binding.tvUserPhone.text = session.userPhone?.let { "📱 $it" } ?: "No phone number — tap below to add"
+        showPhone(session.userPhone)
 
         // Avatar: first letter of first + last name
         val parts = name.trim().split(" ")
@@ -130,11 +164,7 @@ class HomeActivity : AppCompatActivity() {
             name.take(2).uppercase()
         binding.tvAvatar.text = initials
 
-        session.userPhone?.let { binding.etMyPhone.setText(it) }
-
-        val labels = INDIAN_LANGUAGES.map { LANGUAGE_LABELS[it] ?: it }
-        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, labels)
-        binding.spinnerLanguage.adapter = adapter
+        binding.spinnerLanguage.adapter = languageAdapter(this)
         val idx = INDIAN_LANGUAGES.indexOf(session.userLanguage ?: "hindi").coerceAtLeast(0)
         binding.spinnerLanguage.setSelection(idx)
     }
@@ -173,10 +203,8 @@ class HomeActivity : AppCompatActivity() {
                 val resp = RetrofitClient.api.getMe(session.bearerToken)
                 if (resp.isSuccessful && resp.body() != null) {
                     val user = resp.body()!!
-                    session.userPhone = user.phone
-                    session.userLanguage = user.preferred_language
-                    binding.tvUserPhone.text = user.phone?.let { "📱 $it" } ?: "No phone number — tap below to add"
-                    if (!user.phone.isNullOrEmpty()) binding.etMyPhone.setText(user.phone)
+                    session.saveUser(user)
+                    showPhone(user.phone)
                     val idx = INDIAN_LANGUAGES.indexOf(user.preferred_language).coerceAtLeast(0)
                     binding.spinnerLanguage.setSelection(idx)
                 }
@@ -187,25 +215,9 @@ class HomeActivity : AppCompatActivity() {
     // ── Phone number save ────────────────────────────────────────────────────
 
     private fun savePhone() {
-        val phone = binding.etMyPhone.text.toString().trim()
-        if (phone.isEmpty()) { Toast.makeText(this, "Enter your phone number first", Toast.LENGTH_SHORT).show(); return }
-        binding.btnSavePhone.isEnabled = false
-        lifecycleScope.launch {
-            try {
-                val resp = RetrofitClient.api.updateProfile(session.bearerToken, UpdateProfileRequest(phone = phone))
-                if (resp.isSuccessful && resp.body() != null) {
-                    session.userPhone = phone
-                    binding.tvUserPhone.text = "📱 $phone"
-                    Toast.makeText(this@HomeActivity, "Phone number saved ✓", Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(this@HomeActivity, parseError(resp.errorBody()?.string()), Toast.LENGTH_LONG).show()
-                }
-            } catch (e: Exception) {
-                Toast.makeText(this@HomeActivity, "Cannot reach server", Toast.LENGTH_SHORT).show()
-            } finally {
-                binding.btnSavePhone.isEnabled = true
-            }
-        }
+        // Numbers are only saved after an SMS OTP proves the user owns them
+        val typed = binding.etMyPhone.text.toString().trim().takeIf { it.isNotEmpty() && it != session.userPhone }
+        startActivity(PhoneAuthActivity.linkIntent(this, prefill = typed))
     }
 
     // ── Outgoing call ────────────────────────────────────────────────────────
@@ -275,7 +287,9 @@ class HomeActivity : AppCompatActivity() {
     // ── Server URL dialog ────────────────────────────────────────────────────
 
     private fun showServerUrlDialog() {
-        val currentUrl = session.serverUrl ?: RetrofitClient.DEFAULT_SERVER
+        val currentUrl = session.serverUrl ?: RetrofitClient.baseUrl.trimEnd('/')
+        // Test sign-ins (Auth emulator) can only be checked by your local backend
+        val resetUrl = if (FirebaseSetup.usingEmulator) LangCallApp.LOCAL_SERVER else RetrofitClient.DEFAULT_SERVER
         val input = TextInputEditText(this).apply {
             setText(currentUrl)
             hint = "https://lang-call.onrender.com"
@@ -284,7 +298,10 @@ class HomeActivity : AppCompatActivity() {
         }
         AlertDialog.Builder(this)
             .setTitle("Server URL")
-            .setMessage("Production: https://lang-call.onrender.com\nLocal (emulator): http://10.0.2.2:8000")
+            .setMessage(
+                "Production: ${RetrofitClient.DEFAULT_SERVER}" +
+                    (if (BuildConfig.DEBUG) "\nLocal (this build): ${LangCallApp.LOCAL_SERVER}" else "")
+            )
             .setView(input)
             .setPositiveButton("Save") { _, _ ->
                 val url = input.text.toString().trim().trimEnd('/')
@@ -297,8 +314,8 @@ class HomeActivity : AppCompatActivity() {
             .setNegativeButton("Cancel", null)
             .setNeutralButton("Reset") { _, _ ->
                 session.serverUrl = null
-                RetrofitClient.configure(RetrofitClient.DEFAULT_SERVER)
-                Toast.makeText(this, "Reset to production server", Toast.LENGTH_SHORT).show()
+                RetrofitClient.configure(resetUrl)
+                Toast.makeText(this, "Reset to $resetUrl", Toast.LENGTH_SHORT).show()
             }
             .show()
     }
@@ -338,15 +355,11 @@ class HomeActivity : AppCompatActivity() {
             .setTitle("Logout")
             .setMessage("Are you sure?")
             .setPositiveButton("Logout") { _, _ ->
-                val token = session.bearerToken
                 try { stopService(Intent(this, CallNotificationService::class.java)) } catch (_: Exception) {}
-                session.clear()
                 lifecycleScope.launch {
-                    try { RetrofitClient.api.logout(token) } catch (_: Exception) {}
+                    AuthFlow.signOut(this@HomeActivity)   // server token revoked, Firebase + device cleared
+                    AuthFlow.goToLogin(this@HomeActivity)
                 }
-                startActivity(Intent(this, LoginActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-                })
             }
             .setNegativeButton("Cancel", null)
             .show()

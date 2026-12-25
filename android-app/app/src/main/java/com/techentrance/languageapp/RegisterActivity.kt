@@ -1,31 +1,36 @@
 package com.techentrance.languageapp
 
-import android.content.Intent
 import android.os.Bundle
+import android.util.Patterns
 import android.view.View
-import android.widget.*
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
-import com.techentrance.languageapp.data.*
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.UserProfileChangeRequest
+import com.techentrance.languageapp.auth.AuthFlow
+import com.techentrance.languageapp.data.INDIAN_LANGUAGES
+import com.techentrance.languageapp.data.languageAdapter
 import com.techentrance.languageapp.databinding.ActivityRegisterBinding
 import kotlinx.coroutines.launch
-import org.json.JSONObject
+import kotlinx.coroutines.tasks.await
 
+/**
+ * Email sign-up. Firebase creates the account and emails a verification link; the user can sign
+ * in once the address is verified. Name and language are kept until that first sign-in.
+ */
 class RegisterActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityRegisterBinding
-    private lateinit var session: SessionManager
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityRegisterBinding.inflate(layoutInflater)
         setContentView(binding.root)
         supportActionBar?.hide()
-        session = SessionManager(this)
 
-        val labels = INDIAN_LANGUAGES.map { LANGUAGE_LABELS[it] ?: it }
-        binding.spinnerLanguage.adapter =
-            ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, labels)
+        binding.spinnerLanguage.adapter = languageAdapter(this)
 
         binding.btnRegister.setOnClickListener { doRegister() }
         binding.tvGoLogin.setOnClickListener { finish() }
@@ -34,73 +39,43 @@ class RegisterActivity : AppCompatActivity() {
     private fun doRegister() {
         val name = binding.etName.text.toString().trim()
         val email = binding.etEmail.text.toString().trim()
-        val phone = binding.etPhone.text.toString().trim().ifEmpty { null }
-        // Do NOT trim password — spaces can be intentional
-        val password = binding.etPassword.text.toString()
-        val langIndex = binding.spinnerLanguage.selectedItemPosition
-        val language = INDIAN_LANGUAGES[langIndex]
+        val password = binding.etPassword.text.toString()          // never trim passwords
+        val confirm = binding.etConfirmPassword.text.toString()
+        val language = INDIAN_LANGUAGES[binding.spinnerLanguage.selectedItemPosition]
 
-        // ── Client-side validation (also validated server-side) ─────────────
-        if (name.length < 2) {
-            showError("Name must be at least 2 characters"); return
-        }
-        if (email.isEmpty() || !android.util.Patterns.EMAIL_ADDRESS.matcher(email).matches()) {
-            showError("Enter a valid email address"); return
-        }
-        if (password.length < 8) {
-            showError("Password must be at least 8 characters"); return
-        }
-        if (!password.any { it.isDigit() }) {
-            showError("Password must contain at least one number (e.g. myPass1)"); return
-        }
-        if (!password.any { it.isLetter() }) {
-            showError("Password must contain at least one letter"); return
-        }
-        if (phone != null && !phone.matches(Regex("^\\+?[0-9]{7,15}$"))) {
-            showError("Phone number must be 7-15 digits (optionally starting with +)"); return
+        when {
+            name.length < 2 -> return toast("Name must be at least 2 characters")
+            !Patterns.EMAIL_ADDRESS.matcher(email).matches() -> return toast("Enter a valid email address")
+            password.length < 8 -> return toast("Password must be at least 8 characters")
+            !password.any { it.isDigit() } || !password.any { it.isLetter() } ->
+                return toast("Password must contain letters and numbers")
+            password != confirm -> return toast("Passwords do not match")
         }
 
         setLoading(true)
         lifecycleScope.launch {
+            val auth = FirebaseAuth.getInstance()
             try {
-                val response = RetrofitClient.api.register(
-                    RegisterRequest(name, email, phone, password, language)
-                )
-                if (response.isSuccessful && response.body() != null) {
-                    session.save(response.body()!!)
-                    startActivity(Intent(this@RegisterActivity, HomeActivity::class.java).apply {
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-                    })
-                } else {
-                    showError(parseError(response.errorBody()?.string()))
-                }
+                val user = auth.createUserWithEmailAndPassword(email, password).await().user!!
+                user.updateProfile(UserProfileChangeRequest.Builder().setDisplayName(name).build()).await()
+                user.sendEmailVerification().await()
+                AuthFlow.savePendingProfile(this@RegisterActivity, email, name, language)
+                auth.signOut()
+                AlertDialog.Builder(this@RegisterActivity)
+                    .setTitle("Check your email")
+                    .setMessage("We sent a verification link to $email.\n\nOpen it to activate your account, then sign in.")
+                    .setCancelable(false)
+                    .setPositiveButton("Go to sign in") { _, _ -> finish() }
+                    .show()
             } catch (e: Exception) {
-                showError("Cannot connect to server. Is the backend running?")
+                AuthFlow.showError(this@RegisterActivity, AuthFlow.friendly(e), "Couldn't create account")
             } finally {
                 setLoading(false)
             }
         }
     }
 
-    private fun showError(msg: String) {
-        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-    }
-
-    private fun parseError(body: String?): String {
-        if (body.isNullOrEmpty()) return "Registration failed"
-        return try {
-            val json = JSONObject(body)
-            // FastAPI validation errors come as {"detail": [{"msg": "..."}]} or {"detail": "..."}
-            val detail = json.get("detail")
-            if (detail is org.json.JSONArray && detail.length() > 0) {
-                detail.getJSONObject(0).optString("msg", body)
-            } else {
-                detail.toString()
-            }
-        } catch (_: Exception) {
-            body
-        }
-    }
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
 
     private fun setLoading(loading: Boolean) {
         binding.btnRegister.isEnabled = !loading

@@ -1,9 +1,17 @@
 package com.techentrance.languageapp
 
 import android.app.*
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.media.AudioAttributes
+import android.media.Ringtone
+import android.media.RingtoneManager
+import android.os.Build
 import android.os.IBinder
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.techentrance.languageapp.data.RetrofitClient
@@ -13,15 +21,11 @@ import okhttp3.*
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
-/**
- * Foreground service that maintains a persistent WebSocket to /notify
- * so incoming LangCall calls are received even when the app is in background.
- */
 class CallNotificationService : Service() {
 
     companion object {
         const val CHANNEL_ID = "langcall_service"
-        const val CHANNEL_CALL_ID = "langcall_incoming"
+        const val CHANNEL_CALL_ID = "langcall_incoming_v2"
         const val NOTIF_ID_SERVICE = 1001
         const val NOTIF_ID_CALL = 1002
 
@@ -32,12 +36,38 @@ class CallNotificationService : Service() {
 
         const val ACTION_ACCEPT = "com.techentrance.languageapp.ACCEPT_CALL"
         const val ACTION_DECLINE = "com.techentrance.languageapp.DECLINE_CALL"
+        const val ACTION_STOP_RINGTONE = "com.techentrance.languageapp.STOP_RINGTONE"
+
+        /** Opens the call (answers it) from the extras of a ringing intent. */
+        fun answerIntent(context: Context, ringing: Intent): Intent? {
+            val roomId = ringing.getStringExtra(EXTRA_ROOM_ID) ?: return null
+            return Intent(context, CallActivity::class.java).apply {
+                putExtra(CallActivity.EXTRA_ROOM_ID, roomId)
+                putExtra(CallActivity.EXTRA_LANGUAGE, SessionManager(context).userLanguage ?: "hindi")
+                putExtra(CallActivity.EXTRA_CALL_ID, ringing.getIntExtra(EXTRA_CALL_ID, -1))
+                putExtra(CallActivity.EXTRA_CALLEE_NAME, ringing.getStringExtra(EXTRA_FROM_NAME) ?: "Caller")
+                putExtra(CallActivity.EXTRA_CALLEE_LANGUAGE, ringing.getStringExtra(EXTRA_FROM_LANG).orEmpty())
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+        }
     }
 
     private val TAG = "CallNotifService"
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var webSocket: WebSocket? = null
     private lateinit var session: SessionManager
+
+    private var ringtone: Ringtone? = null
+    private var vibrator: Vibrator? = null
+
+    private val stopAlarmReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            stopAlarm()
+            if (intent.action == ACTION_DECLINE) {
+                getSystemService(NotificationManager::class.java).cancel(NOTIF_ID_CALL)
+            }
+        }
+    }
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -51,10 +81,24 @@ class CallNotificationService : Service() {
         try {
             createNotificationChannels()
             startForeground(NOTIF_ID_SERVICE, buildServiceNotification())
+            registerAlarmReceiver()
             connectNotifySocket()
         } catch (e: Exception) {
             Log.e(TAG, "Service startup error: ${e.message}")
             stopSelf()
+        }
+    }
+
+    @Suppress("UnspecifiedRegisterReceiverFlag")
+    private fun registerAlarmReceiver() {
+        val filter = IntentFilter().apply {
+            addAction(ACTION_DECLINE)
+            addAction(ACTION_STOP_RINGTONE)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(stopAlarmReceiver, filter, RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(stopAlarmReceiver, filter)
         }
     }
 
@@ -66,7 +110,6 @@ class CallNotificationService : Service() {
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
                 Log.d(TAG, "Notify socket connected")
-                // Keep-alive ping every 25s
                 scope.launch {
                     while (isActive) {
                         delay(25_000)
@@ -76,7 +119,9 @@ class CallNotificationService : Service() {
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
-                val json = JSONObject(text)
+                // The server answers keep-alive pings with a plain "pong": not JSON, nothing to do.
+                // (Parsing it used to throw, which dropped this socket and missed calls for 5 s.)
+                val json = runCatching { JSONObject(text) }.getOrNull() ?: return
                 if (json.optString("type") == "incoming_call") {
                     val roomId = json.optString("room_id")
                     val callId = json.optInt("call_id")
@@ -88,7 +133,6 @@ class CallNotificationService : Service() {
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 Log.e(TAG, "Notify socket failed: ${t.message}")
-                // Reconnect after 5 seconds
                 scope.launch {
                     delay(5000)
                     connectNotifySocket()
@@ -98,38 +142,77 @@ class CallNotificationService : Service() {
     }
 
     private fun showIncomingCallNotification(callId: Int, roomId: String, fromName: String, fromLang: String) {
-        val acceptIntent = Intent(this, CallActivity::class.java).apply {
-            putExtra(CallActivity.EXTRA_ROOM_ID, roomId)
-            putExtra(CallActivity.EXTRA_LANGUAGE, session.userLanguage ?: "hindi")
-            putExtra(CallActivity.EXTRA_CALL_ID, callId)
+        // The ringing screen: shown over the lock screen, answers only when the user presses
+        // Answer. (Opening the call screen directly would answer — and turn the mic on — by itself.)
+        val ringIntent = Intent(this, IncomingCallActivity::class.java).apply {
+            putExtra(EXTRA_ROOM_ID, roomId)
+            putExtra(EXTRA_CALL_ID, callId)
+            putExtra(EXTRA_FROM_NAME, fromName)
+            putExtra(EXTRA_FROM_LANG, fromLang)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
+        val ringPending = PendingIntent.getActivity(
+            this, callId + 2000, ringIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        // The notification's own Answer button is a deliberate tap, so it opens the call directly
         val acceptPending = PendingIntent.getActivity(
-            this, callId, acceptIntent,
+            this, callId, answerIntent(this, ringIntent)!!,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val declineIntent = Intent(ACTION_DECLINE).apply { putExtra(EXTRA_CALL_ID, callId) }
+        val declineIntent = Intent(ACTION_DECLINE).apply { putExtra(EXTRA_CALL_ID, callId); setPackage(packageName) }
         val declinePending = PendingIntent.getBroadcast(
             this, callId + 1000, declineIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val langLabel = fromLang.replaceFirstChar { it.uppercase() }
+        val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+
         val notification = NotificationCompat.Builder(this, CHANNEL_CALL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_call)
             .setContentTitle("Incoming LangCall from $fromName")
             .setContentText("Speaks $langLabel — tap to answer with translation")
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setFullScreenIntent(acceptPending, true)
+            .setFullScreenIntent(ringPending, true)
+            .setContentIntent(ringPending)
+            .setSound(ringtoneUri)
+            .setVibrate(longArrayOf(0, 800, 400, 800, 400))
             .addAction(android.R.drawable.ic_menu_call, "Answer", acceptPending)
             .addAction(android.R.drawable.ic_delete, "Decline", declinePending)
             .setAutoCancel(true)
             .build()
 
-        getSystemService(NotificationManager::class.java)
-            .notify(NOTIF_ID_CALL, notification)
+        getSystemService(NotificationManager::class.java).notify(NOTIF_ID_CALL, notification)
+        startAlarm()
+    }
+
+    private fun startAlarm() {
+        stopAlarm()
+        val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+        ringtone = RingtoneManager.getRingtone(this, uri)?.apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) isLooping = true
+            play()
+        }
+        @Suppress("DEPRECATION")
+        vibrator = (getSystemService(VIBRATOR_SERVICE) as Vibrator).also { vib ->
+            val pattern = longArrayOf(0, 800, 400, 800, 400, 800, 400)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vib.vibrate(VibrationEffect.createWaveform(pattern, 0))
+            } else {
+                @Suppress("DEPRECATION")
+                vib.vibrate(pattern, 0)
+            }
+        }
+    }
+
+    private fun stopAlarm() {
+        runCatching { ringtone?.stop() }
+        ringtone = null
+        runCatching { vibrator?.cancel() }
+        vibrator = null
     }
 
     private fun buildServiceNotification(): Notification {
@@ -153,9 +236,19 @@ class CallNotificationService : Service() {
             it.description = "Background call listening"
             manager.createNotificationChannel(it)
         }
+
+        val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
         NotificationChannel(CHANNEL_CALL_ID, "Incoming Calls", NotificationManager.IMPORTANCE_HIGH).also {
             it.description = "Incoming LangCall notifications"
             it.enableVibration(true)
+            it.vibrationPattern = longArrayOf(0, 800, 400, 800, 400)
+            it.setSound(
+                ringtoneUri,
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
             manager.createNotificationChannel(it)
         }
     }
@@ -166,6 +259,8 @@ class CallNotificationService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        stopAlarm()
+        runCatching { unregisterReceiver(stopAlarmReceiver) }
         scope.cancel()
         webSocket?.close(1000, "Service stopped")
     }

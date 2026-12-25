@@ -38,12 +38,30 @@ class UserLogin(BaseModel):
 class UserResponse(BaseModel):
     id: int
     name: str
-    email: str
+    email: Optional[str]
     phone: Optional[str]
+    phone_verified: bool = False
+    auth_provider: str = "legacy"
     preferred_language: str
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class FirebaseLoginRequest(BaseModel):
+    """Sent by the app right after any Firebase sign-in (email, Google or phone OTP)."""
+    id_token: str
+    name: Optional[str] = None                 # used when creating a brand-new account
+    preferred_language: Optional[str] = None   # used when creating a brand-new account
+
+
+class FirebaseLoginResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserResponse
+    is_new_user: bool = False
+    needs_profile: bool = False   # app should ask for name / language
+    needs_phone: bool = False     # app should ask the user to verify a mobile number
 
 
 class TokenResponse(BaseModel):
@@ -53,8 +71,9 @@ class TokenResponse(BaseModel):
 
 
 class UpdateProfileRequest(BaseModel):
+    name: Optional[str] = None
     preferred_language: Optional[str] = None
-    phone: Optional[str] = None
+    phone: Optional[str] = None   # rejected: a phone number can only be added by verifying it with OTP
     fcm_token: Optional[str] = None
 
 

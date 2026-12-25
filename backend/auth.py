@@ -95,10 +95,18 @@ def get_current_user(
     return user
 
 
-def decode_token_user_id(token: str) -> Optional[int]:
-    """Used for WebSocket auth — returns user_id or None (no DB check here, just decode)."""
+def user_from_token(token: Optional[str], db: Session) -> Optional[models.User]:
+    """WebSocket auth: same checks as get_current_user (signature, expiry, account exists,
+    token not revoked by logout / password change) but returns None instead of raising."""
+    if not token:
+        return None
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        return int(payload["sub"])
+        user_id = int(payload["sub"])
+        token_ver = int(payload.get("ver", 0))
     except Exception:
         return None
+    user = db.query(models.User).filter(models.User.id == user_id).first()
+    if not user or token_ver != (user.token_version or 0):
+        return None
+    return user

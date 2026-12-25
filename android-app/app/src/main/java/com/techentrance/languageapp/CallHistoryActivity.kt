@@ -1,5 +1,6 @@
 package com.techentrance.languageapp
 
+import android.content.Intent
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
@@ -86,6 +87,8 @@ class CallHistoryActivity : AppCompatActivity() {
             val tvLanguages: TextView = v.findViewById(R.id.tvLanguages)
             val tvDate: TextView = v.findViewById(R.id.tvDate)
             val tvDuration: TextView = v.findViewById(R.id.tvDuration)
+            val btnCallBack: TextView = v.findViewById(R.id.btnCallBack)
+            val btnViewTranscript: TextView = v.findViewById(R.id.btnViewTranscript)
             val btnBlock: TextView = v.findViewById(R.id.btnBlock)
         }
 
@@ -123,8 +126,27 @@ class CallHistoryActivity : AppCompatActivity() {
                 if (isMissed) 0xFFFF5722.toInt() else 0xFF4CAF50.toInt()
             )
 
+            holder.btnCallBack.setOnClickListener {
+                val phone = item.other_phone
+                if (phone.isNullOrEmpty()) {
+                    Toast.makeText(this@CallHistoryActivity, "Phone number not available", Toast.LENGTH_SHORT).show()
+                } else {
+                    startActivity(Intent(this@CallHistoryActivity, HomeActivity::class.java).apply {
+                        putExtra(HomeActivity.EXTRA_PREFILL_PHONE, phone)
+                        flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    })
+                }
+            }
+
+            holder.btnViewTranscript.setOnClickListener {
+                startActivity(Intent(this@CallHistoryActivity, TranscriptViewActivity::class.java).apply {
+                    putExtra(TranscriptViewActivity.EXTRA_ROOM_ID, item.room_id)
+                    putExtra(TranscriptViewActivity.EXTRA_CALLEE_NAME, item.other_name)
+                    putExtra(TranscriptViewActivity.EXTRA_DATE, formatDate(item.started_at))
+                })
+            }
+
             holder.btnBlock.setOnClickListener {
-                // We need a phone number to block — use other_name as fallback label
                 val pos = holder.adapterPosition
                 blockUser(item.other_name, item.other_name) {
                     items.removeAt(pos)

@@ -1,6 +1,8 @@
 package com.techentrance.languageapp
 
 import android.Manifest
+import android.app.NotificationManager
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.media.AudioAttributes
@@ -11,9 +13,12 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.view.View
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
@@ -53,6 +58,15 @@ class CallActivity : AppCompatActivity() {
     private var muted = false
     private var speakerOn = false
     private var callStatus = "timeout"   // updated to "completed" when both connect
+    private var bothConnected = false
+
+    // While a translation plays, the mic sends silence instead of sound: otherwise the phone
+    // would hear its own speaker and translate that back to the other person (an echo loop).
+    // Read from the recording thread, hence @Volatile.
+    @Volatile private var playingTranslation = false
+    @Volatile private var micQuietUntil = 0L        // a short tail after playback, for room echo
+    private val ECHO_TAIL_MS = 400L
+    private val peerSpeakingTimeout = Runnable { showIdleStatus() }
 
     // WakeLock — keeps CPU alive so mic recording doesn't stop when screen turns off
     private var wakeLock: PowerManager.WakeLock? = null
@@ -98,6 +112,9 @@ class CallActivity : AppCompatActivity() {
         supportActionBar?.hide()
 
         session = SessionManager(this)
+        sendBroadcast(Intent(CallNotificationService.ACTION_STOP_RINGTONE).setPackage(packageName))
+        // Answering from the notification's button leaves it on screen otherwise
+        getSystemService(NotificationManager::class.java).cancel(CallNotificationService.NOTIF_ID_CALL)
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
 
         roomId = intent.getStringExtra(EXTRA_ROOM_ID) ?: "room1"
@@ -115,8 +132,14 @@ class CallActivity : AppCompatActivity() {
         acquireWakeLock()
         requestAudioFocus()
 
-        audioPlayer = AudioPlayer()
-        audioStreamer = AudioStreamer { chunk -> if (callActive && !muted) wsManager.sendAudio(chunk) }
+        volumeControlStream = AudioManager.STREAM_VOICE_CALL   // volume keys set the call volume
+        audioPlayer = AudioPlayer(cacheDir) { playing -> onTranslationPlaying(playing) }
+        audioStreamer = AudioStreamer { chunk ->
+            if (!callActive || muted) return@AudioStreamer
+            val listening = playingTranslation || SystemClock.elapsedRealtime() < micQuietUntil
+            // Silence (not nothing) keeps the server's sentence timing right
+            wsManager.sendAudio(if (listening) ByteArray(chunk.size) else chunk)
+        }
 
         if (callId != -1) {
             lifecycleScope.launch {
@@ -125,6 +148,16 @@ class CallActivity : AppCompatActivity() {
         }
 
         setupWebSocket()
+        // Back must not hang up silently (an edge swipe is easy to do by accident mid-call)
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                AlertDialog.Builder(this@CallActivity)
+                    .setMessage("End this call?")
+                    .setPositiveButton("End call") { _, _ -> endCall() }
+                    .setNegativeButton("Stay", null)
+                    .show()
+            }
+        })
         binding.btnEndCall.setOnClickListener { endCall() }
         binding.btnEndCall2.setOnClickListener { endCall() }
         binding.btnMute.setOnClickListener { toggleMute() }
@@ -181,21 +214,54 @@ class CallActivity : AppCompatActivity() {
         wsManager = WebSocketManager(
             onAudioReceived = { bytes ->
                 runOnUiThread {
-                    audioPlayer.playMp3(bytes, cacheDir)
+                    audioPlayer.enqueueMp3(bytes)
                     showSpeakingAnimation()
+                }
+            },
+            onPeerSpeaking = {
+                runOnUiThread {
+                    setStatus("🗣 $calleeName is speaking…", connected = true)
+                    showSpeakingAnimation()
+                    // If their sentence turns out to be noise, nothing arrives: don't stay stuck
+                    timerHandler.removeCallbacks(peerSpeakingTimeout)
+                    timerHandler.postDelayed(peerSpeakingTimeout, 15_000)
+                }
+            },
+            onYouSaid = { original, translated ->
+                runOnUiThread {
+                    binding.tvYouSaid.text = when {
+                        original.isEmpty() -> "🤷 Didn't catch that — please say it again, a little slower"
+                        translated.isEmpty() -> "“$original”\n→ ⚠ couldn't translate this one"
+                        else -> "“$original”\n→ $translated"
+                    }
+                    if (original.isNotEmpty()) saveTranscriptLine(original, translated, speakerSlot = "me")
+                }
+            },
+            onPeerLeft = {
+                runOnUiThread {
+                    if (isFinishing) return@runOnUiThread
+                    bothConnected = false
+                    setStatus("$calleeName ended the call", connected = false)
+                    Toast.makeText(this, "$calleeName ended the call", Toast.LENGTH_SHORT).show()
+                    // A moment to read the last translation, then close (endCall saves the record)
+                    Handler(Looper.getMainLooper()).postDelayed({ if (!isFinishing) endCall() }, 2500)
                 }
             },
             onTranscriptReceived = { original, translated ->
                 runOnUiThread {
+                    timerHandler.removeCallbacks(peerSpeakingTimeout)
+                    if (audioPlayer.isPlaying) showPlayingStatus() else showIdleStatus()
                     if (original.isNotEmpty()) {
                         binding.tvOriginal.text = original
-                        binding.tvTranslated.text = translated.ifEmpty { "—" }
+                        // Empty translation = the server couldn't translate this sentence
+                        binding.tvTranslated.text = translated.ifEmpty { "⚠ Translation unavailable for this sentence" }
                         saveTranscriptLine(original, translated)
                     }
                 }
             },
             onConnected = { slot ->
                 runOnUiThread {
+                    if (slot == "user_b") bothConnected = true   // joining second: the caller is already there
                     val waiting = if (slot == "user_a") "Ringing… waiting for $calleeName" else "Connected — speak now"
                     setStatus(waiting, connected = true)
                     binding.tvLive.visibility = View.VISIBLE
@@ -206,9 +272,10 @@ class CallActivity : AppCompatActivity() {
             onBothConnected = {
                 runOnUiThread {
                     callStatus = "completed"
+                    bothConnected = true
                     startTimer()
                     binding.tvCallTimer.visibility = View.VISIBLE
-                    setStatus("Call active — speak in ${language.replaceFirstChar { it.uppercase() }}", connected = true)
+                    showIdleStatus()
                 }
             },
             onCallTimeout = {
@@ -258,6 +325,30 @@ class CallActivity : AppCompatActivity() {
     private fun beginStreaming() {
         audioStreamer.startStreaming()
         callActive = true
+    }
+
+    // ── Turn-taking ──────────────────────────────────────────────────────────
+
+    private fun onTranslationPlaying(playing: Boolean) {
+        playingTranslation = playing
+        if (playing) {
+            timerHandler.removeCallbacks(peerSpeakingTimeout)
+            showPlayingStatus()
+            binding.tvMicIcon.text = "👂"
+        } else {
+            micQuietUntil = SystemClock.elapsedRealtime() + ECHO_TAIL_MS
+            binding.tvMicIcon.text = if (muted) "🔇" else "🎤"
+            showIdleStatus()
+        }
+    }
+
+    private fun showPlayingStatus() {
+        setStatus("🔊 $calleeName, in ${language.replaceFirstChar { it.uppercase() }}… (listening)", connected = true)
+    }
+
+    private fun showIdleStatus() {
+        if (!bothConnected) return
+        setStatus("Your turn — speak in ${language.replaceFirstChar { it.uppercase() }}, then pause", connected = true)
     }
 
     // ── Mute ────────────────────────────────────────────────────────────────
@@ -325,7 +416,7 @@ class CallActivity : AppCompatActivity() {
 
     // ── Transcript saving ────────────────────────────────────────────────────
 
-    private fun saveTranscriptLine(original: String, translated: String) {
+    private fun saveTranscriptLine(original: String, translated: String, speakerSlot: String = "them") {
         lifecycleScope.launch {
             try {
                 val db = AppDatabase.get(this@CallActivity)
@@ -335,7 +426,7 @@ class CallActivity : AppCompatActivity() {
                         otherPersonName = calleeName,
                         originalText = original,
                         translatedText = translated,
-                        speakerSlot = "them",
+                        speakerSlot = speakerSlot,
                     )
                 )
             } catch (_: Exception) {}
@@ -349,6 +440,7 @@ class CallActivity : AppCompatActivity() {
             cleanup(); finish(); return
         }
         callActive = false
+        timerHandler.removeCallbacks(peerSpeakingTimeout)
         val durationSeconds = stopTimer()
         dotsRunnable?.let { dotsHandler.removeCallbacks(it) }
         audioStreamer.stopStreaming()
@@ -405,6 +497,7 @@ class CallActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         callActive = false
+        timerHandler.removeCallbacks(peerSpeakingTimeout)
         stopTimer()
         dotsRunnable?.let { dotsHandler.removeCallbacks(it) }
         if (::audioStreamer.isInitialized) audioStreamer.stopStreaming()

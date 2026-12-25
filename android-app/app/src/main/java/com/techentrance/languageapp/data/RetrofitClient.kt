@@ -8,8 +8,8 @@ import retrofit2.converter.gson.GsonConverterFactory
 import java.util.concurrent.TimeUnit
 
 object RetrofitClient {
-    // Production server on Render — works on any device worldwide, no setup needed.
-    const val DEFAULT_SERVER = "https://lang-call.onrender.com"
+    // Production server on Render. Set at build time: -PserverUrl=https://… (see app/build.gradle)
+    val DEFAULT_SERVER: String = BuildConfig.SERVER_URL
 
     private var currentServer: String = DEFAULT_SERVER
     private var _api: ApiService? = null

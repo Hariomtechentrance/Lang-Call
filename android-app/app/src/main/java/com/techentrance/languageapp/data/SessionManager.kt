@@ -20,6 +20,8 @@ class SessionManager(context: Context) {
         private const val KEY_PHONE = "phone"
         private const val KEY_LANGUAGE = "language"
         private const val KEY_SERVER_URL = "server_url"
+        private const val KEY_PROVIDER = "auth_provider"
+        private const val KEY_PHONE_VERIFIED = "phone_verified"
 
         private fun buildPrefs(context: Context): SharedPreferences {
             return try {
@@ -73,13 +75,33 @@ class SessionManager(context: Context) {
     val isLoggedIn: Boolean get() = token != null
     val bearerToken: String get() = "Bearer ${token.orEmpty()}"
 
+    /** legacy | password | google.com | phone — decides how "change password" works. */
+    var authProvider: String?
+        get() = prefs.getString(KEY_PROVIDER, "legacy")
+        set(v) = prefs.edit().putString(KEY_PROVIDER, v).apply()
+
+    var phoneVerified: Boolean
+        get() = prefs.getBoolean(KEY_PHONE_VERIFIED, false)
+        set(v) = prefs.edit().putBoolean(KEY_PHONE_VERIFIED, v).apply()
+
     fun save(response: TokenResponse) {
         token = response.access_token
-        userId = response.user.id
-        userName = response.user.name
-        userEmail = response.user.email
-        userPhone = response.user.phone
-        userLanguage = response.user.preferred_language
+        saveUser(response.user)
+    }
+
+    fun save(response: FirebaseLoginResponse) {
+        token = response.access_token
+        saveUser(response.user)
+    }
+
+    fun saveUser(user: UserResponse) {
+        userId = user.id
+        userName = user.name
+        userEmail = user.email
+        userPhone = user.phone
+        userLanguage = user.preferred_language
+        authProvider = user.auth_provider
+        phoneVerified = user.phone_verified
     }
 
     fun clear() = prefs.edit().clear().apply()

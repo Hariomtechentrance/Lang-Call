@@ -16,6 +16,12 @@ class WebSocketManager(
     private val onReconnecting: (Int) -> Unit = {},
     private val onReconnected: () -> Unit = {},
     private val onCallTimeout: () -> Unit = {},
+    /** The other person started a sentence; its translation is on the way. */
+    private val onPeerSpeaking: () -> Unit = {},
+    /** What the server understood from your last sentence ("" = it caught nothing), and its translation. */
+    private val onYouSaid: (String, String) -> Unit = { _, _ -> },
+    /** The other person ended the call. */
+    private val onPeerLeft: () -> Unit = {},
     private val onError: (String) -> Unit,
 ) {
     private val TAG = "WebSocketManager"
@@ -69,6 +75,9 @@ class WebSocketManager(
                     }
                     "peer_joined" -> onBothConnected()
                     "call_timeout" -> onCallTimeout()
+                    "peer_speaking" -> onPeerSpeaking()
+                    "peer_left" -> onPeerLeft()
+                    "you_said" -> onYouSaid(json.optString("original"), json.optString("translated"))
                     "audio" -> {
                         onTranscriptReceived(
                             json.optString("original"),

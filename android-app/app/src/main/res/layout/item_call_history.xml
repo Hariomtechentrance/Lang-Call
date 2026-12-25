@@ -73,13 +73,33 @@
 
             <!-- Block button -->
             <TextView
+                android:id="@+id/btnCallBack"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="📞 Call Back"
+                android:textColor="#FF4CAF50"
+                android:textSize="11sp"
+                android:paddingTop="4dp"
+                android:background="?attr/selectableItemBackgroundBorderless"/>
+
+            <TextView
+                android:id="@+id/btnViewTranscript"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="📝 Transcript"
+                android:textColor="#FFBB86FC"
+                android:textSize="11sp"
+                android:paddingTop="4dp"
+                android:background="?attr/selectableItemBackgroundBorderless"/>
+
+            <TextView
                 android:id="@+id/btnBlock"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="🚫 Block"
                 android:textColor="#FFFF5722"
                 android:textSize="11sp"
-                android:paddingTop="6dp"
+                android:paddingTop="4dp"
                 android:background="?attr/selectableItemBackgroundBorderless"/>
         </LinearLayout>
     </LinearLayout>

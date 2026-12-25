@@ -182,9 +182,14 @@
         app:cardCornerRadius="16dp"
         app:cardBackgroundColor="#FF16213E">
 
-        <LinearLayout
+        <ScrollView
             android:layout_width="match_parent"
             android:layout_height="match_parent"
+            android:fillViewport="true">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
             android:orientation="vertical"
             android:padding="16dp">
 
@@ -254,8 +259,33 @@
                 android:text="—"
                 android:textColor="#FF9C27B0"
                 android:textSize="18sp"
-                android:textStyle="bold"/>
+                android:textStyle="bold"
+                android:layout_marginBottom="14dp"/>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="#33FFFFFF"
+                android:layout_marginBottom="14dp"/>
+
+            <!-- What the server understood from you, and what the other person heard -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="You said (and they heard):"
+                android:textColor="#99FFFFFF"
+                android:textSize="12sp"
+                android:layout_marginBottom="4dp"/>
+
+            <TextView
+                android:id="@+id/tvYouSaid"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="—"
+                android:textColor="#CCFFFFFF"
+                android:textSize="14sp"/>
         </LinearLayout>
+        </ScrollView>
     </com.google.android.material.card.MaterialCardView>
 
     <!-- Bottom Controls: Mute | Speaker | End -->

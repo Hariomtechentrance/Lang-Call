@@ -2,78 +2,175 @@ package com.techentrance.languageapp
 
 import android.content.Intent
 import android.os.Bundle
+import android.util.Patterns
 import android.view.View
+import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
-import com.techentrance.languageapp.data.LoginRequest
-import com.techentrance.languageapp.data.RetrofitClient
-import com.techentrance.languageapp.data.SessionManager
+import com.google.firebase.auth.FirebaseAuth
+import com.techentrance.languageapp.auth.AuthFlow
+import com.techentrance.languageapp.auth.FirebaseSetup
 import com.techentrance.languageapp.databinding.ActivityLoginBinding
 import kotlinx.coroutines.launch
-import org.json.JSONObject
+import kotlinx.coroutines.tasks.await
 
+/**
+ * Sign in with Google, a mobile number (SMS OTP) or email + password.
+ * New users can create an account; "Forgot password?" emails a reset link.
+ */
 class LoginActivity : AppCompatActivity() {
 
+    companion object {
+        const val EXTRA_MESSAGE = "message"
+    }
+
     private lateinit var binding: ActivityLoginBinding
-    private lateinit var session: SessionManager
+    private val auth by lazy { FirebaseAuth.getInstance() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityLoginBinding.inflate(layoutInflater)
         setContentView(binding.root)
         supportActionBar?.hide()
-        session = SessionManager(this)
 
-        binding.btnLogin.setOnClickListener { doLogin() }
+        binding.tvTestMode.visibility = if (FirebaseSetup.usingEmulator) View.VISIBLE else View.GONE
+        intent.getStringExtra(EXTRA_MESSAGE)?.let { showDialog("Please sign in", it) }
+
+        binding.btnLogin.setOnClickListener { signInWithEmail() }
+        binding.btnGoogle.setOnClickListener { signInWithGoogle() }
+        binding.btnPhone.setOnClickListener {
+            startActivity(Intent(this, PhoneAuthActivity::class.java))
+        }
+        binding.tvForgot.setOnClickListener { forgotPassword() }
         binding.tvGoRegister.setOnClickListener {
             startActivity(Intent(this, RegisterActivity::class.java))
         }
     }
 
-    private fun doLogin() {
+    // ── Email + password ────────────────────────────────────────
+
+    private fun signInWithEmail() {
         val email = binding.etEmail.text.toString().trim()
-        // Never trim passwords — the user may have intentionally included spaces
-        val password = binding.etPassword.text.toString()
+        val password = binding.etPassword.text.toString()   // never trim passwords
+        if (!Patterns.EMAIL_ADDRESS.matcher(email).matches()) { toast("Enter a valid email address"); return }
+        if (password.isEmpty()) { toast("Enter your password"); return }
 
-        if (email.isEmpty()) {
-            Toast.makeText(this, "Enter your email", Toast.LENGTH_SHORT).show(); return
+        runWithProgress {
+            val user = auth.signInWithEmailAndPassword(email, password).await().user!!
+            if (!user.isEmailVerified) {
+                auth.signOut()
+                askToVerifyEmail(email, password)
+                return@runWithProgress
+            }
+            val (name, language) = AuthFlow.pendingProfile(this, email)
+            AuthFlow.completeSignIn(this, name, language)
         }
-        if (password.isEmpty()) {
-            Toast.makeText(this, "Enter your password", Toast.LENGTH_SHORT).show(); return
-        }
+    }
 
+    private fun askToVerifyEmail(email: String, password: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Verify your email")
+            .setMessage("We sent a verification link to $email. Open it, then sign in again.\n\nDidn't get it? Check spam, or send it again.")
+            .setPositiveButton("OK", null)
+            .setNeutralButton("Send again") { _, _ ->
+                runWithProgress {
+                    val user = auth.signInWithEmailAndPassword(email, password).await().user!!
+                    user.sendEmailVerification().await()
+                    auth.signOut()
+                    toast("Verification email sent to $email")
+                }
+            }
+            .show()
+    }
+
+    // ── Forgot password ─────────────────────────────────────────
+
+    private fun forgotPassword() {
+        val input = EditText(this).apply {
+            hint = "Email address"
+            inputType = android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+            setText(binding.etEmail.text)
+        }
+        val box = LinearLayout(this).apply { setPadding(60, 20, 60, 0); addView(input) }
+        AlertDialog.Builder(this)
+            .setTitle("Reset your password")
+            .setMessage("Enter your account email. We'll send you a link to choose a new password.")
+            .setView(box)
+            .setPositiveButton("Send link") { _, _ ->
+                val email = input.text.toString().trim()
+                if (!Patterns.EMAIL_ADDRESS.matcher(email).matches()) { toast("Enter a valid email address"); return@setPositiveButton }
+                runWithProgress {
+                    try {
+                        auth.sendPasswordResetEmail(email).await()
+                    } catch (e: com.google.firebase.auth.FirebaseAuthInvalidUserException) {
+                        // Same message either way, so nobody can test which emails have accounts
+                    }
+                    showDialog("Check your email",
+                        "If an account exists for $email, a password reset link is on its way. " +
+                        "Open it, choose a new password, then sign in here.")
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ── Google ──────────────────────────────────────────────────
+
+    private fun signInWithGoogle() {
+        if (FirebaseSetup.usingEmulator) { emulatorGoogleDialog(); return }
+        runWithProgress {
+            AuthFlow.signInWithGoogle(this)
+            AuthFlow.completeSignIn(this)
+        }
+    }
+
+    /** Test mode only: pretend to be a Google account (the emulator can't talk to Google). */
+    private fun emulatorGoogleDialog() {
+        val email = EditText(this).apply { hint = "Google email (test)"; setText("test.user@gmail.com") }
+        val name = EditText(this).apply { hint = "Name"; setText("Test User") }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(60, 20, 60, 0); addView(email); addView(name)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Test Google sign-in")
+            .setMessage("Test mode uses a pretend Google account.")
+            .setView(box)
+            .setPositiveButton("Sign in") { _, _ ->
+                runWithProgress {
+                    AuthFlow.signInWithGoogleOnEmulator(email.text.toString().trim(), name.text.toString().trim())
+                    AuthFlow.completeSignIn(this)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ── Helpers ─────────────────────────────────────────────────
+
+    private fun runWithProgress(block: suspend () -> Unit) {
         setLoading(true)
         lifecycleScope.launch {
             try {
-                val response = RetrofitClient.api.login(LoginRequest(email, password))
-                if (response.isSuccessful && response.body() != null) {
-                    session.save(response.body()!!)
-                    startActivity(Intent(this@LoginActivity, HomeActivity::class.java))
-                    finish()
-                } else {
-                    // Show the exact server message (e.g. remaining attempts, lockout duration)
-                    Toast.makeText(this@LoginActivity, parseError(response.errorBody()?.string()), Toast.LENGTH_LONG).show()
-                }
+                block()
             } catch (e: Exception) {
-                Toast.makeText(this@LoginActivity, "Cannot connect to server", Toast.LENGTH_SHORT).show()
+                AuthFlow.showError(this@LoginActivity, AuthFlow.friendly(e))
             } finally {
                 setLoading(false)
             }
         }
     }
 
-    private fun parseError(body: String?): String {
-        if (body.isNullOrEmpty()) return "Login failed"
-        return try {
-            JSONObject(body).getString("detail")
-        } catch (_: Exception) {
-            body
-        }
-    }
-
     private fun setLoading(loading: Boolean) {
-        binding.btnLogin.isEnabled = !loading
+        listOf(binding.btnLogin, binding.btnGoogle, binding.btnPhone).forEach { it.isEnabled = !loading }
         binding.progressBar.visibility = if (loading) View.VISIBLE else View.GONE
     }
+
+    private fun showDialog(title: String, message: String) {
+        AlertDialog.Builder(this).setTitle(title).setMessage(message).setPositiveButton("OK", null).show()
+    }
+
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
 }

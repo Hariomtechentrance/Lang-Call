@@ -19,7 +19,12 @@ android-app/captures/
 android-app/.externalNativeBuild/
 android-app/.cxx/
 android-app/keystore.jks
+android-app/keystore.properties
+android-app/app/google-services.json
 
 # ── General ──────────────────────────────────────────
 .DS_Store
 *.log
+
+# ── IDE (per-computer settings) ──────────────────────
+.idea/

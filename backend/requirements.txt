@@ -10,3 +10,5 @@ python-dotenv==1.0.1
 SpeechRecognition==3.10.4
 gTTS==2.5.1
 deep-translator==1.11.4
+requests>=2.31
+firebase-admin==7.8.0
