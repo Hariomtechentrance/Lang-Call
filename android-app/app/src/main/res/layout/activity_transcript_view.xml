@@ -21,7 +21,7 @@
             android:layout_height="40dp"
             android:src="@android:drawable/ic_media_previous"
             android:background="?attr/selectableItemBackgroundBorderless"
-            android:tint="@color/white"
+            app:tint="@color/white"
             android:contentDescription="Back"/>
 
         <TextView
@@ -42,7 +42,7 @@
             android:layout_height="40dp"
             android:src="@android:drawable/ic_menu_edit"
             android:background="?attr/selectableItemBackgroundBorderless"
-            android:tint="@color/white"
+            app:tint="@color/white"
             android:contentDescription="Copy transcript"/>
 
         <!-- Share -->
@@ -52,7 +52,7 @@
             android:layout_height="40dp"
             android:src="@android:drawable/ic_menu_share"
             android:background="?attr/selectableItemBackgroundBorderless"
-            android:tint="@color/white"
+            app:tint="@color/white"
             android:contentDescription="Share transcript"/>
 
     </LinearLayout>

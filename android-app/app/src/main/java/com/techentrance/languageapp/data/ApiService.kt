@@ -29,6 +29,13 @@ interface ApiService {
         @Body body: UpdateProfileRequest,
     ): Response<UserResponse>
 
+    /** Same as updateProfile, blocking: for registering a new push token from a background thread. */
+    @PUT("users/me/profile")
+    fun updateProfileBlocking(
+        @Header("Authorization") token: String,
+        @Body body: UpdateProfileRequest,
+    ): Call<UserResponse>
+
     @GET("users/phone/{phone}")
     suspend fun findByPhone(
         @Header("Authorization") token: String,
@@ -88,6 +95,16 @@ interface ApiService {
         @Path("phone") phone: String,
     ): Response<Map<String, String>>
 
+    /**
+     * Reports the other person on a call (201). 403 = you weren't on that call,
+     * 404 = their account is gone, 429 = too many reports for now.
+     */
+    @POST("reports")
+    suspend fun reportUser(
+        @Header("Authorization") token: String,
+        @Body body: ReportRequest,
+    ): Response<ReportResponse>
+
     @GET("users/blocked")
     suspend fun getBlockedUsers(
         @Header("Authorization") token: String,
@@ -120,6 +137,42 @@ interface ApiService {
         @Header("Authorization") token: String,
         @Body body: PlayPurchaseRequest,
     ): Response<WalletResponse>
+
+    // ── Legal: consent, complaints, your data ─────────────────────────────
+
+    /** Terms/Privacy version, public page paths, Grievance Officer, complaint categories. */
+    @GET("legal")
+    suspend fun getLegal(): Response<LegalResponse>
+
+    /** The privacy notice for the consent screen (en, kn, hi, ta, te, ml). */
+    @GET("legal/notice")
+    suspend fun getNotice(@Query("lang") lang: String): Response<NoticeResponse>
+
+    /** Accept the Terms + Privacy Policy and confirm 18+. 409 = they changed meanwhile (reload). */
+    @POST("users/me/consent")
+    suspend fun giveConsent(
+        @Header("Authorization") token: String,
+        @Body body: ConsentRequest,
+    ): Response<UserResponse>
+
+    /** A complaint to the Grievance Officer (201). Works signed out too: token may be null. */
+    @POST("grievances")
+    suspend fun fileGrievance(
+        @Header("Authorization") token: String?,
+        @Body body: GrievanceRequest,
+    ): Response<GrievanceView>
+
+    @GET("users/me/grievances")
+    suspend fun myGrievances(
+        @Header("Authorization") token: String,
+    ): Response<MyGrievancesResponse>
+
+    /** Everything LangCall holds about this account, as a JSON file (right to access). */
+    @Streaming
+    @GET("users/me/export")
+    suspend fun exportMyData(
+        @Header("Authorization") token: String,
+    ): Response<okhttp3.ResponseBody>
 
     /** Development servers only: free minutes for trying calls without Google Play. */
     @POST("wallet/test-credit")

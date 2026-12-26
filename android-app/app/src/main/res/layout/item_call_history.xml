@@ -71,7 +71,6 @@
                 android:textSize="13sp"
                 android:textStyle="bold"/>
 
-            <!-- Block button -->
             <TextView
                 android:id="@+id/btnCallBack"
                 android:layout_width="wrap_content"
@@ -100,6 +99,17 @@
                 android:textColor="#FFFF5722"
                 android:textSize="11sp"
                 android:paddingTop="4dp"
+                android:background="?attr/selectableItemBackgroundBorderless"/>
+
+            <TextView
+                android:id="@+id/btnReport"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="⚑ Report"
+                android:textColor="#FFFFB74D"
+                android:textSize="11sp"
+                android:paddingTop="4dp"
+                android:contentDescription="Report this person"
                 android:background="?attr/selectableItemBackgroundBorderless"/>
         </LinearLayout>
     </LinearLayout>

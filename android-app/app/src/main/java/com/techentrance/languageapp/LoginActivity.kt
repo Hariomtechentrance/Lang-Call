@@ -45,6 +45,10 @@ class LoginActivity : AppCompatActivity() {
             startActivity(Intent(this, PhoneAuthActivity::class.java))
         }
         binding.tvForgot.setOnClickListener { forgotPassword() }
+        binding.tvTerms.setOnClickListener { WebPages.open(this, WebPages.TERMS) }
+        binding.tvPrivacy.setOnClickListener { WebPages.open(this, WebPages.PRIVACY) }
+        // Signed out: the website's complaint form (it can also look up a ticket's answer)
+        binding.tvHelp.setOnClickListener { WebPages.open(this, WebPages.GRIEVANCE) }
         binding.tvGoRegister.setOnClickListener {
             startActivity(Intent(this, RegisterActivity::class.java))
         }

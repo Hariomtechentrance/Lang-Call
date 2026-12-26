@@ -1,7 +1,6 @@
 package com.techentrance.languageapp
 
 import android.Manifest
-import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -114,9 +113,8 @@ class CallActivity : AppCompatActivity() {
         supportActionBar?.hide()
 
         session = SessionManager(this)
-        sendBroadcast(Intent(CallNotificationService.ACTION_STOP_RINGTONE).setPackage(packageName))
-        // Answering from the notification's button leaves it on screen otherwise
-        getSystemService(NotificationManager::class.java).cancel(CallNotificationService.NOTIF_ID_CALL)
+        // Answering from the notification's button leaves it ringing on screen otherwise
+        CallAlerts.stopRinging(this)
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
 
         roomId = intent.getStringExtra(EXTRA_ROOM_ID) ?: "room1"
@@ -169,6 +167,10 @@ class CallActivity : AppCompatActivity() {
             }
         })
         binding.btnEndCall.setOnClickListener { endCall() }
+        // Report the other person; if they're blocked too, the call ends right away
+        binding.btnReport.setOnClickListener {
+            ReportDialog.show(this, roomId, calleeName) { blocked -> if (blocked) endCall() }
+        }
         binding.btnEndCall2.setOnClickListener { endCall() }
         binding.btnMute.setOnClickListener { toggleMute() }
         binding.btnSpeaker.setOnClickListener { toggleSpeaker() }

@@ -128,7 +128,7 @@
                     android:layout_height="36dp"
                     android:src="@android:drawable/ic_menu_day"
                     android:background="?attr/selectableItemBackgroundBorderless"
-                    android:tint="@color/white"
+                    app:tint="@color/white"
                     android:layout_marginEnd="4dp"
                     android:contentDescription="Toggle dark mode"/>
 
@@ -139,7 +139,7 @@
                     android:layout_height="36dp"
                     android:src="@android:drawable/ic_menu_preferences"
                     android:background="?attr/selectableItemBackgroundBorderless"
-                    android:tint="@color/white"
+                    app:tint="@color/white"
                     android:layout_marginEnd="4dp"
                     android:contentDescription="Settings"/>
 
@@ -150,7 +150,7 @@
                     android:layout_height="36dp"
                     android:src="@android:drawable/ic_menu_edit"
                     android:background="?attr/selectableItemBackgroundBorderless"
-                    android:tint="@color/white"
+                    app:tint="@color/white"
                     android:layout_marginEnd="4dp"
                     android:contentDescription="Edit Profile"/>
 

@@ -31,14 +31,22 @@ object SessionRefresher {
     const val SESSION_ENDED = "Your session has ended. Please sign in again."
     const val SUSPENDED = "This account has been suspended. Contact LangCall support."
 
+    /** True when the last renewal was refused because LangCall suspended this account. */
+    @Volatile private var lastRefusalSuspended = false
+
+    /** What to tell the user after refreshBlocking returned null. */
+    fun refusalMessage(): String = if (lastRefusalSuspended) SUSPENDED else SESSION_ENDED
+
     /**
      * Blocking — call from a background thread only.
      * @param staleToken the token the server just refused (so a refresh another thread already did is reused)
-     * @return the new token, or null when the user must sign in again (signed out, account deleted or suspended)
+     * @return the new token, or null when the user must sign in again (signed out, account deleted or
+     *   suspended: refusalMessage() then says which)
      * @throws IOException when Firebase or the server can't be reached: keep the session and try later
      */
     @Throws(IOException::class)
     fun refreshBlocking(context: Context, staleToken: String?): String? = synchronized(lock) {
+        lastRefusalSuspended = false
         val session = SessionManager(context)
         val current = session.token
         if (current != null && staleToken != null && current != staleToken) return current
@@ -56,7 +64,11 @@ object SessionRefresher {
         } ?: return null
 
         val resp = RetrofitClient.authApi.firebaseLoginBlocking(FirebaseLoginRequest(idToken)).execute()
-        if (resp.code() == 401 || resp.code() == 403) return null
+        if (resp.code() == 401 || resp.code() == 403) {
+            lastRefusalSuspended = resp.code() == 403 &&
+                (resp.errorBody()?.string()?.contains("suspended", ignoreCase = true) == true)
+            return null
+        }
         val body = resp.body() ?: throw IOException("Session refresh failed: HTTP ${resp.code()}")
         session.save(body)
         Log.i(TAG, "LangCall session renewed")

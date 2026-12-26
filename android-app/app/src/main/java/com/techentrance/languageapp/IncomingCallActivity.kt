@@ -1,6 +1,5 @@
 package com.techentrance.languageapp
 
-import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -78,11 +77,8 @@ class IncomingCallActivity : AppCompatActivity() {
 
     private fun stopRinging(declined: Boolean) {
         handler.removeCallbacks(giveUp)
-        val action = if (declined) CallNotificationService.ACTION_DECLINE else CallNotificationService.ACTION_STOP_RINGTONE
-        sendBroadcast(Intent(action)
-            .putExtra(CallNotificationService.EXTRA_CALL_ID, intent.getIntExtra(CallNotificationService.EXTRA_CALL_ID, -1))
-            .setPackage(packageName))
-        getSystemService(NotificationManager::class.java).cancel(CallNotificationService.NOTIF_ID_CALL)
+        if (declined) CallAlerts.decline(this, intent.getIntExtra(CallNotificationService.EXTRA_CALL_ID, -1))
+        else CallAlerts.stopRinging(this)
         finish()
     }
 

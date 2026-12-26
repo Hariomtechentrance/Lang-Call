@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Report a person (ReportDialog): why, optional details, and whether to block them too -->
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingHorizontal="24dp"
+        android:paddingTop="8dp">
+
+        <TextView
+            android:id="@+id/tvReportIntro"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textSize="14sp"
+            android:textColor="#DE000000"
+            android:layout_marginBottom="8dp"/>
+
+        <RadioGroup
+            android:id="@+id/rgReason"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content">
+
+            <RadioButton
+                android:id="@+id/rbAbuse"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Abusive or threatening"/>
+
+            <RadioButton
+                android:id="@+id/rbHate"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Hate speech (religion, caste, language, region…)"/>
+
+            <RadioButton
+                android:id="@+id/rbSpam"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Spam or unwanted calls"/>
+
+            <RadioButton
+                android:id="@+id/rbScam"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Scam or fraud"/>
+
+            <RadioButton
+                android:id="@+id/rbSexual"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Sexual or inappropriate"/>
+
+            <RadioButton
+                android:id="@+id/rbOther"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Something else"/>
+        </RadioGroup>
+
+        <EditText
+            android:id="@+id/etDetails"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:hint="What happened? (optional)"
+            android:inputType="textMultiLine|textCapSentences"
+            android:maxLength="500"
+            android:minLines="2"
+            android:gravity="top"
+            android:importantForAutofill="no"/>
+
+        <CheckBox
+            android:id="@+id/cbBlock"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:checked="true"/>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="LangCall's team sees who reported, why, and when the call was. We never record what was said."
+            android:textColor="#8A000000"
+            android:textSize="12sp"/>
+    </LinearLayout>
+</ScrollView>

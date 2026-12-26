@@ -51,6 +51,12 @@ data class UserResponse(
     val phone_verified: Boolean = false,
     val auth_provider: String = "legacy",   // legacy | password | google.com | phone
     val balance_seconds: Int = 0,           // minutes left, in seconds
+    // Must accept the current Terms of Use + Privacy Policy first (ConsentActivity); calls are
+    // refused until then. consent_reminder = accepted over a year ago: show the yearly reminder.
+    val needs_consent: Boolean = false,
+    val consent_reminder: Boolean = false,
+    // The server rings this phone by push message, so no background connection is needed
+    val push_ready: Boolean = false,
 )
 
 /** What the server shows about another user: enough to call them, never their email or number. */
@@ -203,4 +209,95 @@ val LANGUAGE_LABELS = mapOf(
     "maithili"  to "Maithili — मैथिली",
     "konkani"   to "Konkani — कोंकणी",
     "sanskrit"  to "Sanskrit — संस्कृतम्",
+)
+
+/** Report the other person on a call. reason: abuse | hate | spam | scam | sexual | other. */
+data class ReportRequest(
+    val room_id: String,
+    val reason: String,
+    val details: String? = null,
+    val block: Boolean = false,
+)
+
+data class ReportResponse(
+    val status: String,
+    val blocked: Boolean,
+    val message: String,
+)
+
+// ── Legal: consent, complaints, your data ─────────────────────────────────────
+
+/** GET /legal: the current Terms/Privacy version, public page paths and who to contact. */
+data class LegalResponse(
+    val version: String,
+    val links: Map<String, String>,             // privacy, terms, refunds, grievance, delete_account, child_safety
+    val company: String?,
+    val support_email: String?,
+    val grievance_officer: GrievanceOfficer?,
+    val notice_languages: Map<String, String>,  // "kn" to "ಕನ್ನಡ" …
+    val grievance_categories: Map<String, String>,   // key to label, in the server's order
+)
+
+data class GrievanceOfficer(
+    val name: String?,
+    val title: String?,
+    val email: String?,
+)
+
+/** GET /legal/notice?lang=kn: the privacy notice for the consent screen, in one language. */
+data class NoticeResponse(
+    val title: String,
+    val intro: String,
+    val points: List<String>,
+    val rights: String,
+    val age: String,
+    val check_age: String,
+    val check_terms: String,
+    val agree: String,
+    val decline: String,
+    val terms: String,
+    val privacy: String,
+    val reminder_title: String,
+    val reminder_intro: String,
+    val language: String,
+    val version: String,
+    val languages: Map<String, String>,
+    val links: Map<String, String>,
+)
+
+data class ConsentRequest(
+    val version: String,
+    val age_confirmed: Boolean,
+    val language: String,
+)
+
+/** A complaint to the Grievance Officer. Give an email or a mobile number to be answered on. */
+data class GrievanceRequest(
+    val name: String,
+    val email: String?,
+    val phone: String?,
+    val category: String,
+    val description: String,
+)
+
+data class GrievanceView(
+    val ticket: String,
+    val category: String,
+    val category_label: String,
+    val status: String,            // open | in_progress | resolved | rejected
+    val status_label: String,
+    val response: String?,
+    val created_at: String?,
+    val due_at: String?,
+    val resolved_at: String?,
+    val message: String? = null,   // only right after filing it
+)
+
+data class MyGrievancesResponse(
+    val grievances: List<GrievanceView>,
+)
+
+/** The privacy notice comes in these languages; others fall back to English. */
+val NOTICE_LANGUAGE_FOR = mapOf(
+    "kannada" to "kn", "hindi" to "hi", "tamil" to "ta", "telugu" to "te", "malayalam" to "ml",
 )

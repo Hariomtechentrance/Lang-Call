@@ -61,6 +61,9 @@ object RetrofitClient {
         val httpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
+            .addInterceptor { chain ->
+                chain.proceed(chain.request().newBuilder().header(AppInfo.HEADER, AppInfo.value).build())
+            }
             .apply { if (context != null) addInterceptor(SessionRenewal(context)) }
             .addInterceptor(HttpLoggingInterceptor().apply {
                 // NONE in release — never log tokens or passwords to logcat
@@ -102,7 +105,7 @@ object RetrofitClient {
                 return response   // offline right now: the screen shows its usual "can't connect"
             }
             if (fresh == null) {
-                SessionRefresher.signOut(context, SessionRefresher.SESSION_ENDED)
+                SessionRefresher.signOut(context, SessionRefresher.refusalMessage())
                 return response
             }
             response.close()

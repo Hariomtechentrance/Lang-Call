@@ -12,6 +12,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.techentrance.languageapp.auth.AuthFlow
 import com.techentrance.languageapp.data.CallHistoryItem
 import com.techentrance.languageapp.data.RetrofitClient
 import com.techentrance.languageapp.data.SessionManager
@@ -66,9 +67,14 @@ class CallHistoryActivity : AppCompatActivity() {
             .setPositiveButton("Block") { _, _ ->
                 lifecycleScope.launch {
                     try {
-                        RetrofitClient.api.blockUser(session.bearerToken, phone)
-                        Toast.makeText(this@CallHistoryActivity, "$name blocked", Toast.LENGTH_SHORT).show()
-                        onDone()
+                        val resp = RetrofitClient.api.blockUser(session.bearerToken, phone)
+                        if (resp.isSuccessful) {
+                            Toast.makeText(this@CallHistoryActivity, "$name blocked", Toast.LENGTH_SHORT).show()
+                            onDone()
+                        } else {
+                            Toast.makeText(this@CallHistoryActivity,
+                                AuthFlow.parseError(resp.errorBody()?.string()), Toast.LENGTH_SHORT).show()
+                        }
                     } catch (_: Exception) {
                         Toast.makeText(this@CallHistoryActivity, "Could not block user", Toast.LENGTH_SHORT).show()
                     }
@@ -90,6 +96,7 @@ class CallHistoryActivity : AppCompatActivity() {
             val btnCallBack: TextView = v.findViewById(R.id.btnCallBack)
             val btnViewTranscript: TextView = v.findViewById(R.id.btnViewTranscript)
             val btnBlock: TextView = v.findViewById(R.id.btnBlock)
+            val btnReport: TextView = v.findViewById(R.id.btnReport)
         }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
@@ -147,12 +154,31 @@ class CallHistoryActivity : AppCompatActivity() {
             }
 
             holder.btnBlock.setOnClickListener {
-                val pos = holder.adapterPosition
-                blockUser(item.other_name, item.other_name) {
-                    items.removeAt(pos)
-                    notifyItemRemoved(pos)
+                val phone = item.other_phone
+                if (phone.isNullOrEmpty()) {
+                    Toast.makeText(this@CallHistoryActivity, "Phone number not available", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                blockUser(phone, item.other_name) { removeCallsWith(phone) }
+            }
+
+            holder.btnReport.setOnClickListener {
+                ReportDialog.show(this@CallHistoryActivity, item.room_id, item.other_name) { blocked ->
+                    val phone = item.other_phone
+                    if (blocked && !phone.isNullOrEmpty()) removeCallsWith(phone)
                 }
             }
+        }
+
+        /** Drops every call with this person from the list (after blocking them). */
+        fun removeCallsWith(phone: String) {
+            for (i in items.indices.reversed()) {
+                if (items[i].other_phone == phone) {
+                    items.removeAt(i)
+                    notifyItemRemoved(i)
+                }
+            }
+            if (items.isEmpty()) binding.layoutEmpty.visibility = View.VISIBLE
         }
 
         private fun formatDuration(seconds: Int): String {

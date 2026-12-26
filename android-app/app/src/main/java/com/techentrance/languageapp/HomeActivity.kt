@@ -4,7 +4,10 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.app.NotificationManager
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.provider.ContactsContract
 import android.text.InputType
 import android.util.Log
@@ -22,6 +25,7 @@ import com.techentrance.languageapp.auth.AuthFlow
 import com.techentrance.languageapp.auth.FirebaseSetup
 import com.techentrance.languageapp.data.*
 import com.techentrance.languageapp.databinding.ActivityHomeBinding
+import com.techentrance.languageapp.push.Push
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
@@ -38,13 +42,8 @@ class HomeActivity : AppCompatActivity() {
     private lateinit var session: SessionManager
     private lateinit var connectivity: ConnectivityObserver
 
-    // Contacts picker
-    private val contactsPermission = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) openContactsPicker() else Toast.makeText(this, "Contacts permission denied", Toast.LENGTH_SHORT).show()
-    }
-
+    // Contacts picker: Android's own picker lets the app read only the one contact chosen, so no
+    // contacts permission is needed and the address book is never read or uploaded.
     private val contactPicker = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -64,7 +63,7 @@ class HomeActivity : AppCompatActivity() {
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { granted -> if (granted) launchNotificationService() }
+    ) { granted -> if (granted) listenForCalls() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -94,7 +93,7 @@ class HomeActivity : AppCompatActivity() {
 
         binding.btnCall.setOnClickListener { initiateCall() }
         binding.btnMinutes.setOnClickListener { startActivity(Intent(this, WalletActivity::class.java)) }
-        binding.btnPickContact.setOnClickListener { requestContactsAndPick() }
+        binding.btnPickContact.setOnClickListener { openContactsPicker() }
         binding.btnSavePhone.setOnClickListener { savePhone() }
         binding.btnSaveLanguage.setOnClickListener { saveLanguage() }
         binding.btnSettings.setOnClickListener { showServerUrlDialog() }
@@ -204,16 +203,13 @@ class HomeActivity : AppCompatActivity() {
 
     // ── Contacts picker ──────────────────────────────────────────────────────
 
-    private fun requestContactsAndPick() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
-            == PackageManager.PERMISSION_GRANTED
-        ) openContactsPicker()
-        else contactsPermission.launch(Manifest.permission.READ_CONTACTS)
-    }
-
     private fun openContactsPicker() {
         val intent = Intent(Intent.ACTION_PICK, ContactsContract.CommonDataKinds.Phone.CONTENT_URI)
-        contactPicker.launch(intent)
+        try {
+            contactPicker.launch(intent)
+        } catch (_: android.content.ActivityNotFoundException) {
+            Toast.makeText(this, "No contacts app on this phone", Toast.LENGTH_SHORT).show()
+        }
     }
 
     // ── Invite friend ────────────────────────────────────────────────────────
@@ -240,6 +236,10 @@ class HomeActivity : AppCompatActivity() {
                     showPhone(user.phone)
                     val idx = INDIAN_LANGUAGES.indexOf(user.preferred_language).coerceAtLeast(0)
                     binding.spinnerLanguage.setSelection(idx)
+                    // New Terms/Privacy Policy, never accepted, or the yearly reminder is due
+                    if (user.needs_consent || user.consent_reminder) {
+                        ConsentActivity.open(this@HomeActivity, reminder = !user.needs_consent)
+                    }
                 }
             } catch (_: Exception) {}
         }
@@ -287,10 +287,15 @@ class HomeActivity : AppCompatActivity() {
                         putExtra(CallActivity.EXTRA_CALLEE_ID, calleeId)
                         putExtra(CallActivity.EXTRA_CALLEE_LANGUAGE, call.callee_language)
                     })
-                } else if (resp.code() == 402) {
-                    showOutOfMinutes(parseError(resp.errorBody()?.string()))
                 } else {
-                    Toast.makeText(this@HomeActivity, parseError(resp.errorBody()?.string()), Toast.LENGTH_LONG).show()
+                    val error = parseError(resp.errorBody()?.string())   // the body can be read only once
+                    when {
+                        resp.code() == 402 -> showOutOfMinutes(error)
+                        // Terms/Privacy not accepted yet (or changed): show them
+                        resp.code() == 403 && error.contains("Terms of Use") ->
+                            ConsentActivity.open(this@HomeActivity, reminder = false)
+                        else -> Toast.makeText(this@HomeActivity, error, Toast.LENGTH_LONG).show()
+                    }
                 }
             } catch (e: Exception) {
                 Toast.makeText(this@HomeActivity, "Can't reach LangCall. Check your internet connection and try again.", Toast.LENGTH_LONG).show()
@@ -369,10 +374,49 @@ class HomeActivity : AppCompatActivity() {
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
             when {
                 ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                        == PackageManager.PERMISSION_GRANTED -> launchNotificationService()
+                        == PackageManager.PERMISSION_GRANTED -> listenForCalls()
                 else -> notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
-        } else launchNotificationService()
+        } else listenForCalls()
+    }
+
+    /**
+     * Incoming calls: by push message when the server can send them (push/Push.kt), otherwise
+     * over an open connection kept by CallNotificationService.
+     */
+    private fun listenForCalls() {
+        askForLockScreenRinging()
+        lifecycleScope.launch {
+            if (Push.register(this@HomeActivity)) {
+                Log.i(TAG, "Calls arrive by push message")
+                runCatching { stopService(Intent(this@HomeActivity, CallNotificationService::class.java)) }
+            } else {
+                launchNotificationService()
+            }
+        }
+    }
+
+    /**
+     * Android 14+ lets an app ring over the lock screen only with "full-screen notifications"
+     * allowed. Calling apps get it on Google Play, but people (or the phone maker) can turn it off.
+     */
+    private fun askForLockScreenRinging() {
+        if (android.os.Build.VERSION.SDK_INT < 34) return
+        if (getSystemService(NotificationManager::class.java).canUseFullScreenIntent()) return
+        val prefs = getSharedPreferences("langcall_app", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("asked_full_screen", false)) return
+        prefs.edit().putBoolean("asked_full_screen", true).apply()
+        AlertDialog.Builder(this)
+            .setTitle("Show calls on the lock screen")
+            .setMessage("So you can see who is calling and answer when your phone is locked, allow LangCall " +
+                "to use full-screen notifications.")
+            .setPositiveButton("Allow") { _, _ ->
+                runCatching {
+                    startActivity(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:$packageName")))
+                }
+            }
+            .setNegativeButton("Not now", null)
+            .show()
     }
 
     private fun launchNotificationService() {

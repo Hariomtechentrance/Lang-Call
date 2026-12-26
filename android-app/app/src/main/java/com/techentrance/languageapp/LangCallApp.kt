@@ -14,6 +14,7 @@ class LangCallApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        SystemBars.install(this)
         FirebaseSetup.init(this)
         RetrofitClient.init(this)
         if (BuildConfig.DEBUG) {

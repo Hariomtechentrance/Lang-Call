@@ -19,19 +19,15 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <!-- Contacts picker -->
-    <uses-permission android:name="android.permission.READ_CONTACTS" />
-
-    <!-- Detect incoming regular phone calls (PSTN) -->
-    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-
     <!-- Vibrate on incoming calls -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
     <application
         android:name=".LangCallApp"
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:theme="@style/AppTheme"
         android:networkSecurityConfig="@xml/network_security_config"
@@ -87,20 +83,35 @@
 
         <activity android:name=".TranscriptViewActivity" android:screenOrientation="portrait"/>
 
-        <!-- Keeps WebSocket alive for incoming call notifications -->
+        <!-- Privacy notice + Terms, accepted before the first call (and the yearly reminder) -->
+        <activity android:name=".ConsentActivity" android:screenOrientation="portrait"/>
+
+        <!-- Help & complaints to the Grievance Officer -->
+        <activity android:name=".GrievanceActivity" android:screenOrientation="portrait"
+            android:windowSoftInputMode="adjustResize"/>
+
+        <!-- Keeps WebSocket alive for incoming call notifications, when push messages can't be used -->
         <service
             android:name=".CallNotificationService"
             android:foregroundServiceType="dataSync"
             android:exported="false"/>
 
-        <!-- Detects incoming regular (PSTN) phone calls -->
-        <receiver
-            android:name=".PhoneStateReceiver"
+        <!-- Incoming calls by push message (Firebase Cloud Messaging): see push/Push.kt -->
+        <service
+            android:name=".push.PushMessagingService"
             android:exported="false">
             <intent-filter>
-                <action android:name="android.intent.action.PHONE_STATE" />
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
             </intent-filter>
-        </receiver>
+        </service>
+        <!-- Push starts only once Push.register runs (never with the local demo's Firebase project) -->
+        <meta-data android:name="firebase_messaging_auto_init_enabled" android:value="false" />
+        <meta-data android:name="firebase_analytics_collection_enabled" android:value="false" />
+
+        <!-- The Decline button on the incoming-call notification -->
+        <receiver
+            android:name=".CallActionReceiver"
+            android:exported="false"/>
 
     </application>
 </manifest>

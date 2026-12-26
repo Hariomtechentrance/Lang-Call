@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- App icon: LangCall's speech bubble, centred in the adaptive icon's 66dp safe zone -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group android:scaleX="1.5" android:scaleY="1.5" android:translateX="13.5" android:translateY="3">
+        <path
+            android:fillColor="#FF8C74F0"
+            android:pathData="M18,20h18a8,8 0,0 1,8 8v6a8,8 0,0 1,-8 8h-6l-8,6v-6h-4a8,8 0,0 1,-8 -8v-6a8,8 0,0 1,8 -8z"/>
+        <path
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="3"
+            android:strokeLineCap="round"
+            android:pathData="M22,30h14M22,35h9"/>
+    </group>
+</vector>
