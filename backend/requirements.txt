@@ -3,12 +3,16 @@ uvicorn[standard]==0.30.1
 websockets==12.0
 sqlalchemy==2.0.30
 psycopg2-binary==2.9.9
+alembic==1.20.1
+redis==8.2.1
+sentry-sdk==3.1.0
 python-jose[cryptography]==3.3.0
 bcrypt>=4.0.0
 pydantic[email]==2.7.4
 python-dotenv==1.0.1
 SpeechRecognition==3.10.4
-gTTS==2.5.1
 deep-translator==1.11.4
 requests>=2.31
 firebase-admin==7.8.0
+# Checks Google Play purchases (play_billing.py); also installed by firebase-admin
+google-auth>=2.30

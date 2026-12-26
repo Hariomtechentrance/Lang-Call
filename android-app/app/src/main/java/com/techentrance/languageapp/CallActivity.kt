@@ -25,6 +25,7 @@ import androidx.lifecycle.lifecycleScope
 import com.techentrance.languageapp.data.CallRecordRequest
 import com.techentrance.languageapp.data.RetrofitClient
 import com.techentrance.languageapp.data.SessionManager
+import com.techentrance.languageapp.data.minutesLeftText
 import com.techentrance.languageapp.databinding.ActivityCallBinding
 import com.techentrance.languageapp.db.AppDatabase
 import com.techentrance.languageapp.db.TranscriptEntity
@@ -59,6 +60,7 @@ class CallActivity : AppCompatActivity() {
     private var speakerOn = false
     private var callStatus = "timeout"   // updated to "completed" when both connect
     private var bothConnected = false
+    private var outOfMinutes = false     // this phone's minutes ran out: offer more after the call
 
     // While a translation plays, the mic sends silence instead of sound: otherwise the phone
     // would hear its own speaker and translate that back to the other person (an echo loop).
@@ -143,7 +145,15 @@ class CallActivity : AppCompatActivity() {
 
         if (callId != -1) {
             lifecycleScope.launch {
-                try { RetrofitClient.api.answerCall(session.bearerToken, callId) } catch (_: Exception) {}
+                val gone = try {
+                    RetrofitClient.api.answerCall(session.bearerToken, callId).code() == 410
+                } catch (_: Exception) { false }
+                // 410 = the caller hung up (or it rang out) before this phone answered
+                if (gone && !isFinishing) {
+                    setStatus("$calleeName already hung up", connected = false)
+                    Toast.makeText(this@CallActivity, "$calleeName already hung up", Toast.LENGTH_LONG).show()
+                    Handler(Looper.getMainLooper()).postDelayed({ if (!isFinishing) endCall() }, 2000)
+                }
             }
         }
 
@@ -244,6 +254,44 @@ class CallActivity : AppCompatActivity() {
                     setStatus("$calleeName ended the call", connected = false)
                     Toast.makeText(this, "$calleeName ended the call", Toast.LENGTH_SHORT).show()
                     // A moment to read the last translation, then close (endCall saves the record)
+                    Handler(Looper.getMainLooper()).postDelayed({ if (!isFinishing) endCall() }, 2500)
+                }
+            },
+            onCallEnded = { msg, reason ->
+                runOnUiThread {
+                    if (isFinishing) return@runOnUiThread
+                    bothConnected = false
+                    // Only the caller pays, and only this phone placed the call when it has no call id
+                    outOfMinutes = reason == "out_of_minutes" && callId == -1
+                    setStatus(msg, connected = false)
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                    Handler(Looper.getMainLooper()).postDelayed({ if (!isFinishing) endCall() }, 2500)
+                }
+            },
+            onMinutes = { secondsLeft, warning ->
+                runOnUiThread {
+                    binding.tvMinutesLeft.visibility = View.VISIBLE
+                    binding.tvMinutesLeft.text = "⏱ ${minutesLeftText(secondsLeft)} left"
+                    if (secondsLeft <= 60) binding.tvMinutesLeft.setTextColor(Color.parseColor("#FFFFB74D"))
+                    warning?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
+                }
+            },
+            onCaption = { original, translated ->
+                runOnUiThread {
+                    // The words arrive a moment before the voice: show them at once (saved with the voice)
+                    timerHandler.removeCallbacks(peerSpeakingTimeout)
+                    if (original.isNotEmpty()) {
+                        binding.tvOriginal.text = original
+                        binding.tvTranslated.text = translated
+                    }
+                }
+            },
+            onCallDeclined = { msg ->
+                runOnUiThread {
+                    if (isFinishing) return@runOnUiThread
+                    callStatus = "declined"
+                    setStatus(msg, connected = false)
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                     Handler(Looper.getMainLooper()).postDelayed({ if (!isFinishing) endCall() }, 2500)
                 }
             },
@@ -448,6 +496,10 @@ class CallActivity : AppCompatActivity() {
         audioPlayer.release()
         saveCallRecord(durationSeconds)
         cleanup()
+        if (outOfMinutes) {
+            startActivity(Intent(this, WalletActivity::class.java)
+                .putExtra(WalletActivity.EXTRA_REASON, "Your minutes ran out during that call. Buy more to keep calling."))
+        }
         finish()
     }
 

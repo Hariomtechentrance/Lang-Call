@@ -30,12 +30,18 @@ if [ ! -x "$VENV/bin/uvicorn" ]; then
   PY="$(command -v python3.12 || command -v python3.11)"
   [ -n "$PY" ] || die "Python 3.11 or 3.12 needed:  brew install python@3.11"
   echo "Setting up the backend in $VENV (first run only, a few minutes)…"
+  "$PY" -m venv "$VENV" && "$VENV/bin/pip" install -q --upgrade pip \
+    || die "Couldn't create the Python environment (see above)."
+fi
+# (Re)install packages whenever backend/requirements.txt changes, not just on the first run
+REQ_SUM="$(shasum "$ROOT/backend/requirements.txt" | cut -d' ' -f1)"
+if [ "$(cat "$VENV/.requirements.sha" 2>/dev/null)" != "$REQ_SUM" ]; then
+  echo "Installing the backend's packages (requirements.txt changed)…"
   # --prefer-binary: take the newest version with a ready-made package for this Mac instead of
   # compiling a newer one from source (e.g. bcrypt 5.1 has no Intel-Mac build and needs Rust)
-  "$PY" -m venv "$VENV" \
-    && "$VENV/bin/pip" install -q --upgrade pip \
-    && "$VENV/bin/pip" install -q --prefer-binary -r "$ROOT/backend/requirements.txt" \
+  "$VENV/bin/pip" install -q --prefer-binary -r "$ROOT/backend/requirements.txt" \
     || die "Couldn't install the backend's packages (see above)."
+  echo "$REQ_SUM" > "$VENV/.requirements.sha"
 fi
 
 IP="$(ipconfig getifaddr en0 || ipconfig getifaddr en1)"

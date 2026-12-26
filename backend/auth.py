@@ -1,5 +1,3 @@
-import os
-import sys
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -9,24 +7,17 @@ from fastapi import Depends, HTTPException
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
+import config
 import models
 from database import get_db
 
-SECRET_KEY = os.getenv("SECRET_KEY", "")
+SECRET_KEY = config.SECRET_KEY   # config refuses to start production without a strong one
 ALGORITHM = "HS256"
-TOKEN_EXPIRE_DAYS = 7           # was 30 — shorter window limits stolen-token damage
+TOKEN_EXPIRE_DAYS = 7           # the app silently gets a new one from Firebase when it expires
 MAX_LOGIN_ATTEMPTS = 5          # lock after this many consecutive failures
 LOCKOUT_MINUTES = 15            # how long an account stays locked
 
-if not SECRET_KEY:
-    if os.getenv("RENDER") or os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("PRODUCTION"):
-        # Hard-fail on production if SECRET_KEY is not set — prevents running with empty key
-        sys.exit("FATAL: SECRET_KEY environment variable is not set. Set it in Render → Environment.")
-    else:
-        # Local development fallback — still warn loudly
-        import logging
-        logging.warning("WARNING: SECRET_KEY not set. Using insecure default for local dev only.")
-        SECRET_KEY = "langcall-local-dev-only-do-not-use-in-prod"
+SUSPENDED_MESSAGE = "This account has been suspended. Contact LangCall support."
 
 bearer_scheme = HTTPBearer()
 
@@ -91,6 +82,8 @@ def get_current_user(
     # Token version check — any logout or password change bumps this, killing all older tokens
     if token_ver != (user.token_version or 0):
         raise HTTPException(status_code=401, detail="Session was revoked. Please login again.")
+    if user.disabled_at is not None:
+        raise HTTPException(status_code=403, detail=SUSPENDED_MESSAGE)
 
     return user
 
@@ -107,6 +100,15 @@ def user_from_token(token: Optional[str], db: Session) -> Optional[models.User]:
     except Exception:
         return None
     user = db.query(models.User).filter(models.User.id == user_id).first()
-    if not user or token_ver != (user.token_version or 0):
+    if not user or token_ver != (user.token_version or 0) or user.disabled_at is not None:
         return None
     return user
+
+
+def websocket_token(headers, query_token: Optional[str]) -> Optional[str]:
+    """Current apps send "Authorization: Bearer …" with the WebSocket handshake. Older ones put
+    ?token=… in the URL, where proxies and access logs can record it: still accepted for them."""
+    auth_header = headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip() or None
+    return query_token

@@ -1,30 +1,67 @@
+# Render Blueprint for LangCall's server. Render dashboard → New → Blueprint → pick this repo.
+# Render shows the monthly cost of every item below before anything is created.
+#
+#   langcall-api    web service, Starter (~US$7/month). Always on: the free plan sleeps after
+#                   15 idle minutes, which drops every phone's incoming-call connection.
+#   langcall-db     PostgreSQL, Basic 256 MB (~US$6/month). Free databases are deleted after 30 days.
+#   langcall-redis  Key Value (Redis), Free. Holds rate-limit counters only; losing it is harmless.
+#
+# Everything is in Singapore, the closest Render region to India.
 services:
   - type: web
     name: langcall-api
-    env: python
-    region: singapore        # Closest free region to India
-    plan: free
+    runtime: python
+    region: singapore
+    plan: starter
     rootDir: backend         # the server's code lives in backend/, not at the top of the repo
-    healthCheckPath: /health
+    numInstances: 1          # call rooms live in one process's memory: scale up, not out
+    healthCheckPath: /ready  # a deploy only gets traffic once it can reach the database
     buildCommand: "pip install -r requirements.txt"
-    startCommand: "uvicorn main:app --host 0.0.0.0 --port $PORT"
+    startCommand: "sh start.sh"
     envVars:
+      - key: APP_ENV
+        value: production
       - key: DATABASE_URL
         fromDatabase:
           name: langcall-db
           property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: langcall-redis
+          property: connectionString
       - key: SECRET_KEY
-        generateValue: true  # Render auto-generates a secure random key
+        generateValue: true  # Render generates a long random key once and keeps it
       # The speech-recognition library needs Python 3.12 or older (it uses audioop, removed in
-      # 3.13). New Render services default to 3.14, where the server would crash at startup.
+      # 3.13). New Render services default to a newer Python, where the server would crash at startup.
       - key: PYTHON_VERSION
         value: "3.11"
       # Your Firebase project ID (Firebase console → Project settings). Render asks for it.
+      # The server refuses to start without it: nobody could sign in.
       - key: FIREBASE_PROJECT_ID
         sync: false
+      # Optional: error reports. Create a free project at sentry.io (platform: FastAPI) and paste its DSN.
+      - key: SENTRY_DSN
+        sync: false
+      # Selling minutes on Google Play: the JSON key of a service account that has access to the app
+      # in Play Console (docs/GO_LIVE.md, "Selling minutes"). Paste the whole JSON. Until it is set,
+      # everyone still gets their free minutes, and the app shows buying as "coming soon".
+      - key: GOOGLE_PLAY_SERVICE_ACCOUNT
+        sync: false
+      # Calls use the caller's minutes. Set to "false" to make every call free (no minutes needed).
+      - key: BILLING_ENABLED
+        value: "true"
+
+  - type: keyvalue
+    name: langcall-redis
+    region: singapore
+    plan: free
+    maxmemoryPolicy: allkeys-lru
+    ipAllowList: []          # reachable only from LangCall's own Render services
 
 databases:
   - name: langcall-db
     databaseName: langcall
     user: langcall_user
-    plan: free               # Render deletes free databases 30 days after creation: upgrade before then
+    region: singapore
+    plan: basic-256mb        # paid plans keep daily backups; free databases are deleted after 30 days

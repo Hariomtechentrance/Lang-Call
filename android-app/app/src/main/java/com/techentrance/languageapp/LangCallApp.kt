@@ -15,10 +15,18 @@ class LangCallApp : Application() {
     override fun onCreate() {
         super.onCreate()
         FirebaseSetup.init(this)
-        // Test-mode sign-ins come from the local Auth emulator, which only a local backend
-        // (started with FIREBASE_AUTH_EMULATOR_HOST) can check — so default to it.
-        if (FirebaseSetup.usingEmulator && SessionManager(this).serverUrl == null) {
-            RetrofitClient.configure(LOCAL_SERVER)
+        RetrofitClient.init(this)
+        if (BuildConfig.DEBUG) {
+            // Debug builds can be pointed at another server (⚙ on the home screen). Release builds
+            // always use the production server baked in at build time, so nobody can be talked into
+            // pointing their app at an impostor server.
+            val saved = SessionManager(this).serverUrl
+            when {
+                saved != null -> RetrofitClient.configure(saved)
+                // Test-mode sign-ins come from the local Auth emulator, which only a local backend
+                // (started with FIREBASE_AUTH_EMULATOR_HOST) can check — so default to it.
+                FirebaseSetup.usingEmulator -> RetrofitClient.configure(LOCAL_SERVER)
+            }
         }
     }
 }

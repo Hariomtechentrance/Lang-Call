@@ -2,144 +2,179 @@
 LangCall Backend — Full Indian Language Translation Call Server
 ---------------------------------------------------------------
 REST:
-  POST /auth/register        — register with phone + language
-  POST /auth/login           — login
-  GET  /users/me             — get profile
-  PUT  /users/me/profile     — update language / phone / fcm_token
-  GET  /users/phone/{phone}  — find user by phone number
-  POST /call/initiate        — start a call to someone by phone number
-  GET  /call/pending         — check for incoming calls (polling fallback)
-  POST /call/answer/{id}     — mark call as answered
+  POST   /auth/firebase        — exchange a Firebase sign-in (email, Google, phone OTP) for a session
+  POST   /auth/logout          — end every session of this account
+  GET    /users/me             — own profile
+  PUT    /users/me/profile     — update name / language / fcm_token
+  DELETE /users/me             — delete the account and its data
+  GET    /users/phone/{phone}  — is this number on LangCall? (public fields only)
+  POST   /call/initiate        — start a call to someone by phone number
+  GET    /call/pending         — incoming calls still ringing (polling fallback)
+  POST   /call/answer/{id}     — mark call as answered
+  GET    /wallet               — minutes left, packs for sale, recent changes
+  POST   /wallet/google-play   — add the minutes of a Google Play purchase (checked with Google)
+  POST   /wallet/test-credit   — development only: add minutes without paying
+  GET    /health, /ready       — liveness / readiness (database reachable)
+  Legacy (old app versions, off in production): POST /auth/register, /auth/login, PUT /auth/change-password
 
-WebSocket:
-  /ws/{room_id}?token=…     — translation call (audio ↔ audio)
-  /notify?token=…            — receive incoming call notifications
+WebSocket (token in "Authorization: Bearer …"; ?token=… still accepted from old app versions):
+  /ws/{room_id}   — translation call (audio ↔ audio)
+  /notify         — incoming call notifications
+
+Runs as ONE process: call rooms and notification sockets live in this process's memory.
+Scale up (a bigger instance), not out, until rooms move to Redis pub/sub.
 """
 import asyncio
 import base64
+import hashlib
 import json
 import logging
-import os
 import secrets
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Dict, Optional
 
-from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy.orm import Session
+import config
+import logging_setup
 
-import models
-import schemas
-import firebase_service
-from auth import (create_token, get_current_user, user_from_token,
-                   hash_password, verify_password, validate_password_strength,
-                   MAX_LOGIN_ATTEMPTS, LOCKOUT_MINUTES)
-from database import Base, SessionLocal, engine, get_db
-from languages import AVAILABLE_LANGUAGES, COMING_SOON, LANGUAGES, is_available, is_valid, unavailable_message
-from phone_utils import to_e164
-from stt_service import transcribe_audio
-from translate_service import translate_text, warm_up
-from tts_service import synthesize_speech
-from vad import UtteranceSegmenter
+logging_setup.configure_logging()
 
-load_dotenv()
-# force=True: auth.py may already have logged a warning at import time, which would otherwise
-# lock the root logger at WARNING and silently hide every INFO line (logins, migrations, calls)
-logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s", force=True)
-logger = logging.getLogger(__name__)
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect  # noqa: E402
+from fastapi.concurrency import run_in_threadpool  # noqa: E402
+from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+from fastapi.responses import JSONResponse  # noqa: E402
+from sqlalchemy import text  # noqa: E402
+from sqlalchemy.exc import OperationalError  # noqa: E402
+from sqlalchemy.orm import Session  # noqa: E402
 
-Base.metadata.create_all(bind=engine)
+import db_migrate  # noqa: E402
+import firebase_service  # noqa: E402
+import models  # noqa: E402
+import play_billing  # noqa: E402
+import ratelimit  # noqa: E402
+import schemas  # noqa: E402
+import wallet  # noqa: E402
+from auth import (create_token, get_current_user, user_from_token, websocket_token,  # noqa: E402
+                  hash_password, verify_password, validate_password_strength,
+                  MAX_LOGIN_ATTEMPTS, LOCKOUT_MINUTES, SUSPENDED_MESSAGE)
+from database import SessionLocal, engine, get_db  # noqa: E402
+from languages import AVAILABLE_LANGUAGES, COMING_SOON, LANGUAGES, is_available, is_valid, unavailable_message  # noqa: E402
+from phone_utils import to_e164  # noqa: E402
+from stt_service import transcribe_audio  # noqa: E402
+from speech_http import warm_up  # noqa: E402
+from translate_service import translate_text  # noqa: E402
+from tts_service import synthesize_speech  # noqa: E402
+from vad import UtteranceSegmenter  # noqa: E402
 
+logger = logging.getLogger("langcall")
+logging_setup.init_sentry()
 
-def run_migrations():
-    """Bring an existing database up to the current schema — works for SQLite and PostgreSQL."""
-    from sqlalchemy import inspect, text
-    inspector = inspect(engine)
-    existing = {col["name"] for col in inspector.get_columns("users")}
-    additions = []
-    for col, ddl in [
-        ("phone", "VARCHAR"),
-        ("fcm_token", "VARCHAR"),
-        ("is_online", "BOOLEAN DEFAULT FALSE"),
-        ("token_version", "INTEGER DEFAULT 0"),
-        ("failed_login_attempts", "INTEGER DEFAULT 0"),
-        ("locked_until", "TIMESTAMP WITH TIME ZONE"),
-        ("phone_verified", "BOOLEAN NOT NULL DEFAULT FALSE"),
-        ("firebase_uid", "VARCHAR"),
-        ("auth_provider", "VARCHAR NOT NULL DEFAULT 'legacy'"),
-    ]:
-        if col not in existing:
-            additions.append(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
+if config.SECRET_KEY == config._DEV_SECRET:
+    logger.warning("SECRET_KEY not set: using an insecure development key (fine on your computer only)")
 
-    if "call_records" in inspector.get_table_names():
-        cr_cols = {col["name"] for col in inspector.get_columns("call_records")}
-        if "status" not in cr_cols:
-            additions.append("ALTER TABLE call_records ADD COLUMN status VARCHAR DEFAULT 'completed'")
+db_migrate.upgrade_database()
 
-    with engine.connect() as conn:
-        for sql in additions:
-            conn.execute(text(sql))
-            logger.info(f"Migration: {sql}")
+ALLOW_LEGACY_PASSWORD_AUTH = config.ALLOW_LEGACY_PASSWORD_AUTH
+MAX_BODY_BYTES = 64 * 1024          # no JSON request here is anywhere near this
+CALL_STATUSES = {"completed", "missed", "timeout", "declined"}
+DELETED_NAME = "Deleted user"
 
-        # email and password_hash became optional (phone-only / Google-only accounts)
-        if engine.dialect.name == "sqlite":
-            cols = conn.execute(text("PRAGMA table_info(users)")).fetchall()  # cid,name,type,notnull,…
-            notnull = {c[1]: c[3] for c in cols}
-            if notnull.get("email") or notnull.get("password_hash"):
-                # SQLite cannot drop NOT NULL in place: rebuild the table and copy the rows
-                old_cols = [c[1] for c in cols]
-                conn.execute(text("ALTER TABLE users RENAME TO users_old"))
-                for (idx,) in conn.execute(text(
-                        "SELECT name FROM sqlite_master WHERE type='index' "
-                        "AND tbl_name='users_old' AND sql IS NOT NULL")).fetchall():
-                    conn.execute(text(f'DROP INDEX "{idx}"'))
-                models.User.__table__.create(bind=conn)
-                common = ", ".join(c.name for c in models.User.__table__.columns if c.name in old_cols)
-                conn.execute(text(f"INSERT INTO users ({common}) SELECT {common} FROM users_old"))
-                conn.execute(text("DROP TABLE users_old"))
-                logger.info("Migration: users.email / users.password_hash now nullable (table rebuilt)")
-        else:
-            for col in ("email", "password_hash"):
-                conn.execute(text(f"ALTER TABLE users ALTER COLUMN {col} DROP NOT NULL"))
-        conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_firebase_uid ON users (firebase_uid)"))
+executor = ThreadPoolExecutor(max_workers=config.PIPELINE_WORKERS, thread_name_prefix="pipeline")
 
-        # Store every phone number in E.164 so lookups match verified Firebase numbers
-        taken = {p for (p,) in conn.execute(text(
-            "SELECT phone FROM users WHERE phone LIKE '+%'")).fetchall()}
-        for uid, phone in conn.execute(text(
-                "SELECT id, phone FROM users WHERE phone IS NOT NULL AND phone NOT LIKE '+%'")).fetchall():
-            e164 = to_e164(phone)
-            if e164 and e164 not in taken:
-                conn.execute(text("UPDATE users SET phone = :p WHERE id = :i"), {"p": e164, "i": uid})
-                taken.add(e164)
-        for bid, phone in conn.execute(text(
-                "SELECT id, blocked_phone FROM blocked_users WHERE blocked_phone NOT LIKE '+%'")).fetchall():
-            e164 = to_e164(phone)
-            if e164:
-                conn.execute(text("UPDATE blocked_users SET blocked_phone = :p WHERE id = :i"),
-                             {"p": e164, "i": bid})
-        conn.commit()
-
-
-run_migrations()
-
-# Old email+password endpoints (/auth/register, /auth/login, /auth/change-password) are kept so
-# app versions already installed keep working. Set ALLOW_LEGACY_PASSWORD_AUTH=false once every
-# user has the Firebase-login version of the app.
-ALLOW_LEGACY_PASSWORD_AUTH = os.getenv("ALLOW_LEGACY_PASSWORD_AUTH", "true").lower() != "false"
-
-app = FastAPI(title="LangCall API", version="2.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-
-executor = ThreadPoolExecutor(max_workers=10)
-
-# room_id → {slot: ws, lang_slot: language}
+# room_id → {slot: ws, lang_slot: language, uid_slot: user id, limit_task: …}
 rooms: Dict[str, dict] = {}
 # user_id → notification WebSocket
 notify_sockets: Dict[int, WebSocket] = {}
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+# ───────────────────────── APP, MIDDLEWARE, ERRORS ─────────────────────────
+
+async def _housekeeping():
+    """Hourly: forget finished calls' ringing records, and log how busy the server is."""
+    while True:
+        try:
+            removed = await run_in_threadpool(_delete_old_pending_calls)
+            logger.info(f"Stats: {len(rooms)} active call room(s), {len(notify_sockets)} app(s) connected"
+                        + (f"; removed {removed} old call record(s)" if removed else ""))
+        except Exception as e:
+            logger.warning(f"Housekeeping failed ({type(e).__name__}: {e})")
+        await asyncio.sleep(3600)
+
+
+def _delete_old_pending_calls() -> int:
+    cutoff = utcnow() - timedelta(days=2)   # long after any call could still be going on
+    with SessionLocal() as db:
+        n = db.query(models.PendingCall).filter(models.PendingCall.created_at < cutoff).delete(
+            synchronize_session=False)
+        db.commit()
+        return n
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    task = asyncio.create_task(_housekeeping())
+    logger.info(f"LangCall API started: env={config.APP_ENV}, database={engine.dialect.name}, "
+                f"rate limits={ratelimit.limiter.backend}, legacy password login="
+                f"{'on' if ALLOW_LEGACY_PASSWORD_AUTH else 'off'}, minutes="
+                f"{'on' if config.BILLING_ENABLED else 'off (calls are free)'}, Google Play purchases="
+                f"{'on' if config.GOOGLE_PLAY_SERVICE_ACCOUNT else 'NOT SET UP (nobody can buy minutes)'}"
+                + (", test top-ups=on" if config.WALLET_TEST_CREDITS else ""))
+    try:
+        yield
+    finally:
+        task.cancel()
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+app = FastAPI(
+    title="LangCall API", version="2.1.0", lifespan=lifespan,
+    # The API explorer lists every endpoint: handy locally, needless attack surface in production
+    docs_url="/docs" if config.ENABLE_DOCS else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if config.ENABLE_DOCS else None,
+)
+if config.CORS_ORIGINS:   # the Android app needs no CORS; only a future website would
+    app.add_middleware(CORSMiddleware, allow_origins=config.CORS_ORIGINS,
+                       allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Authorization", "Content-Type"])
+
+
+@app.middleware("http")
+async def harden_responses(request: Request, call_next):
+    length = request.headers.get("content-length")
+    if length and length.isdigit() and int(length) > MAX_BODY_BYTES:
+        return JSONResponse({"detail": "Request too large"}, status_code=413)
+    started = time.monotonic()
+    response = await call_next(request)
+    elapsed = time.monotonic() - started
+    if elapsed > 2:
+        logger.warning(f"Slow request: {request.method} {request.url.path} took {elapsed:.1f}s")
+    h = response.headers
+    h.setdefault("Cache-Control", "no-store")          # responses carry personal data and tokens
+    h.setdefault("X-Content-Type-Options", "nosniff")
+    h.setdefault("X-Frame-Options", "DENY")
+    h.setdefault("Referrer-Policy", "no-referrer")
+    if config.IS_PRODUCTION:
+        h.setdefault("Strict-Transport-Security", "max-age=31536000")
+    return response
+
+
+@app.exception_handler(OperationalError)
+async def database_unavailable(request: Request, exc: OperationalError):
+    logger.error(f"Database unavailable during {request.method} {request.url.path}: {exc.orig!r}")
+    return JSONResponse({"detail": "LangCall is busy right now. Please try again in a moment."},
+                        status_code=503, headers={"Retry-After": "5"})
+
+
+@app.exception_handler(Exception)
+async def unexpected_error(request: Request, exc: Exception):
+    logger.exception(f"Unhandled error during {request.method} {request.url.path}")
+    return JSONResponse({"detail": "Something went wrong on our side. Please try again."}, status_code=500)
 
 
 # ───────────────────────── HELPERS ─────────────────────────
@@ -163,18 +198,27 @@ def make_room_id() -> str:
     return f"call_{secrets.token_hex(12)}"
 
 
+def is_blocked(db: Session, blocker_id: int, phone: Optional[str]) -> bool:
+    return bool(phone) and db.query(models.BlockedUser).filter(
+        models.BlockedUser.blocker_id == blocker_id,
+        models.BlockedUser.blocked_phone == phone,
+    ).first() is not None
+
+
 async def push_notification(user_id: int, payload: dict):
     ws = notify_sockets.get(user_id)
     if ws:
         try:
             await ws.send_text(json.dumps(payload))
         except Exception:
-            notify_sockets.pop(user_id, None)
+            if notify_sockets.get(user_id) is ws:
+                notify_sockets.pop(user_id, None)
 
 
 # ───────────────────────── AUTH ─────────────────────────
 
-@app.post("/auth/register", response_model=schemas.TokenResponse, status_code=201)
+@app.post("/auth/register", response_model=schemas.TokenResponse, status_code=201,
+          dependencies=[ratelimit.per_ip("legacy_auth", 20, 60)])
 def register(payload: schemas.UserRegister, db: Session = Depends(get_db)):
     """Legacy email+password registration (old app versions). New app uses POST /auth/firebase."""
     require_legacy_auth()
@@ -183,9 +227,7 @@ def register(payload: schemas.UserRegister, db: Session = Depends(get_db)):
     if not is_available(payload.preferred_language):
         raise HTTPException(400, unavailable_message(payload.preferred_language))
 
-    # Normalise email to lowercase
     email = payload.email.strip().lower()
-
     if db.query(models.User).filter(models.User.email == email).first():
         raise HTTPException(400, "Email already registered")
 
@@ -207,14 +249,15 @@ def register(payload: schemas.UserRegister, db: Session = Depends(get_db)):
     db.add(user)
     db.commit()
     db.refresh(user)
-    logger.info(f"New user registered: id={user.id} email={email}")
+    logger.info(f"New legacy user registered: id={user.id}")
     return schemas.TokenResponse(
         access_token=create_token(user.id, user.token_version),
         user=schemas.UserResponse.model_validate(user),
     )
 
 
-@app.post("/auth/login", response_model=schemas.TokenResponse)
+@app.post("/auth/login", response_model=schemas.TokenResponse,
+          dependencies=[ratelimit.per_ip("legacy_auth", 20, 60)])
 def login(payload: schemas.UserLogin, db: Session = Depends(get_db)):
     """Legacy email+password login (old app versions). New app uses POST /auth/firebase."""
     require_legacy_auth()
@@ -223,20 +266,17 @@ def login(payload: schemas.UserLogin, db: Session = Depends(get_db)):
     if user and not user.password_hash:
         raise HTTPException(400, "This account signs in with Google, mobile OTP or the new email login. "
                                  "Please update the app.")
+    if user and user.disabled_at is not None:
+        raise HTTPException(403, SUSPENDED_MESSAGE)
 
     # ── Account lockout check ────────────────────────────────────────────────
     if user and user.locked_until:
-        if datetime.now(timezone.utc) < user.locked_until.replace(tzinfo=timezone.utc):
-            mins_left = int((user.locked_until.replace(tzinfo=timezone.utc) - datetime.now(timezone.utc)).total_seconds() / 60) + 1
-            raise HTTPException(
-                429,
-                f"Too many failed attempts. Account locked for {mins_left} more minute(s)."
-            )
-        else:
-            # Lockout expired — reset
-            user.failed_login_attempts = 0
-            user.locked_until = None
-            db.commit()
+        if utcnow() < user.locked_until.replace(tzinfo=timezone.utc):
+            mins_left = int((user.locked_until.replace(tzinfo=timezone.utc) - utcnow()).total_seconds() / 60) + 1
+            raise HTTPException(429, f"Too many failed attempts. Account locked for {mins_left} more minute(s).")
+        user.failed_login_attempts = 0
+        user.locked_until = None
+        db.commit()
 
     # ── Credential check ─────────────────────────────────────────────────────
     if not user or not verify_password(payload.password, user.password_hash):
@@ -244,37 +284,34 @@ def login(payload: schemas.UserLogin, db: Session = Depends(get_db)):
             attempts = (user.failed_login_attempts or 0) + 1
             user.failed_login_attempts = attempts
             if attempts >= MAX_LOGIN_ATTEMPTS:
-                from datetime import timedelta
-                user.locked_until = datetime.now(timezone.utc) + timedelta(minutes=LOCKOUT_MINUTES)
+                user.locked_until = utcnow() + timedelta(minutes=LOCKOUT_MINUTES)
                 user.failed_login_attempts = 0
                 db.commit()
-                raise HTTPException(
-                    429,
-                    f"Too many failed attempts. Account locked for {LOCKOUT_MINUTES} minutes."
-                )
+                raise HTTPException(429, f"Too many failed attempts. Account locked for {LOCKOUT_MINUTES} minutes.")
             db.commit()
             remaining = MAX_LOGIN_ATTEMPTS - attempts
             raise HTTPException(401, f"Incorrect password. {remaining} attempt(s) remaining before lockout.")
         raise HTTPException(401, "No account found with that email address.")
 
-    # ── Success ───────────────────────────────────────────────────────────────
     user.failed_login_attempts = 0
     user.locked_until = None
     db.commit()
     db.refresh(user)
-    logger.info(f"Login: user id={user.id}")
+    logger.info(f"Legacy login: user id={user.id}")
     return schemas.TokenResponse(
         access_token=create_token(user.id, user.token_version or 0),
         user=schemas.UserResponse.model_validate(user),
     )
 
 
-@app.post("/auth/firebase", response_model=schemas.FirebaseLoginResponse)
+@app.post("/auth/firebase", response_model=schemas.FirebaseLoginResponse,
+          dependencies=[ratelimit.per_ip("firebase_login", 60, 60)])
 def firebase_login(payload: schemas.FirebaseLoginRequest, db: Session = Depends(get_db)):
     """Exchange a Firebase ID token (email, Google or phone-OTP sign-in) for a LangCall session.
 
     Also used to attach a mobile number: after the app verifies a number with OTP and links it
     to the signed-in Firebase user, it calls this again and the verified number is saved.
+    The app also calls this whenever its LangCall session expires (it keeps the Firebase sign-in).
     """
     try:
         ident = firebase_service.verify_id_token(payload.id_token)
@@ -315,9 +352,12 @@ def firebase_login(payload: schemas.FirebaseLoginRequest, db: Session = Depends(
         if existing and (existing.firebase_uid is None):
             user = _link_existing(existing)
 
+    if user is not None and user.disabled_at is not None:
+        raise HTTPException(403, SUSPENDED_MESSAGE)
+
     if user is None:
         language = payload.preferred_language if (payload.preferred_language and is_available(payload.preferred_language)) else None
-        name = (payload.name or ident.name or "").strip()
+        name = (payload.name or ident.name or "").strip()[:60]
         user = models.User(
             name=name or "LangCall user",
             email=email,
@@ -351,6 +391,7 @@ def firebase_login(payload: schemas.FirebaseLoginRequest, db: Session = Depends(
 
     db.commit()
     db.refresh(user)
+    wallet.give_free_minutes(db, user)
     logger.info(f"Firebase login: user id={user.id} provider={ident.provider} new={is_new}")
     return schemas.FirebaseLoginResponse(
         access_token=create_token(user.id, user.token_version or 0),
@@ -373,9 +414,9 @@ def logout(
     return {"status": "logged out"}
 
 
-# ───────────────────────── CHANGE PASSWORD ──────────────
+# ───────────────────────── CHANGE PASSWORD (legacy) ──────────────
 
-@app.put("/auth/change-password")
+@app.put("/auth/change-password", dependencies=[ratelimit.per_ip("legacy_auth", 20, 60)])
 def change_password(
     payload: schemas.ChangePasswordRequest,
     current_user: models.User = Depends(get_current_user),
@@ -402,11 +443,13 @@ def change_password(
 # ───────────────────────── USER ─────────────────────────
 
 @app.get("/users/me", response_model=schemas.UserResponse)
-def get_me(current_user: models.User = Depends(get_current_user)):
+def get_me(current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    wallet.give_free_minutes(db, current_user)   # accounts from before minutes existed get them too
     return current_user
 
 
-@app.put("/users/me/profile", response_model=schemas.UserResponse)
+@app.put("/users/me/profile", response_model=schemas.UserResponse,
+         dependencies=[ratelimit.per_user("profile", 30, 60)])
 def update_profile(
     payload: schemas.UpdateProfileRequest,
     current_user: models.User = Depends(get_current_user),
@@ -439,39 +482,66 @@ def update_profile(
     return current_user
 
 
-@app.get("/users/phone/{phone}", response_model=schemas.UserResponse)
+@app.delete("/users/me", status_code=204, dependencies=[ratelimit.per_user("delete_account", 5, 3600)])
+def delete_account(
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Delete the account and everything about it (required by Google Play and India's DPDP Act).
+
+    The other person's call history keeps the call itself (it is their record too), with this
+    account's name replaced by "Deleted user". The Firebase sign-in is deleted by the app.
+    """
+    uid = current_user.id
+    db.query(models.BlockedUser).filter(models.BlockedUser.blocker_id == uid).delete(synchronize_session=False)
+    # Unused minutes go with the account. The number stays in free_minutes_claims (as a hash) so
+    # signing up again doesn't give another free batch.
+    db.query(models.WalletEntry).filter(models.WalletEntry.user_id == uid).delete(synchronize_session=False)
+    db.query(models.PendingCall).filter(
+        (models.PendingCall.caller_id == uid) | (models.PendingCall.callee_id == uid)
+    ).delete(synchronize_session=False)
+    db.query(models.CallRecord).filter(models.CallRecord.caller_id == uid).update(
+        {"caller_id": 0, "caller_name": DELETED_NAME}, synchronize_session=False)
+    db.query(models.CallRecord).filter(models.CallRecord.callee_id == uid).update(
+        {"callee_id": 0, "callee_name": DELETED_NAME}, synchronize_session=False)
+    db.delete(current_user)
+    db.commit()
+    logger.info(f"Account deleted: user id={uid}")
+    return Response(status_code=204)
+
+
+@app.get("/users/phone/{phone}", response_model=schemas.PublicUserResponse,
+         dependencies=[ratelimit.per_user("lookup", 20, 60), ratelimit.per_user("lookup_day", 300, 86400)])
 def find_by_phone(
     phone: str,
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    """Only what a caller needs (id, name, language): never someone else's email or number.
+    Rate-limited so nobody can scan phone numbers to find out who uses LangCall."""
     user = db.query(models.User).filter(models.User.phone == normalize_phone(phone)).first()
-    if not user:
+    if not user or user.disabled_at is not None or is_blocked(db, user.id, current_user.phone):
         raise HTTPException(404, "No LangCall user found with that phone number")
     return user
 
 
 # ───────────────────────── BLOCK USER ─────────────────────────
 
-@app.post("/users/block/{phone}")
+@app.post("/users/block/{phone}", dependencies=[ratelimit.per_user("block", 30, 60)])
 def block_user(
     phone: str,
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     clean = normalize_phone(phone)
-    existing = db.query(models.BlockedUser).filter(
-        models.BlockedUser.blocker_id == current_user.id,
-        models.BlockedUser.blocked_phone == clean,
-    ).first()
-    if existing:
+    if is_blocked(db, current_user.id, clean):
         return {"status": "already blocked"}
     db.add(models.BlockedUser(blocker_id=current_user.id, blocked_phone=clean))
     db.commit()
     return {"status": "blocked"}
 
 
-@app.delete("/users/block/{phone}")
+@app.delete("/users/block/{phone}", dependencies=[ratelimit.per_user("block", 30, 60)])
 def unblock_user(
     phone: str,
     current_user: models.User = Depends(get_current_user),
@@ -491,9 +561,7 @@ def get_blocked(
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    rows = db.query(models.BlockedUser).filter(
-        models.BlockedUser.blocker_id == current_user.id
-    ).all()
+    rows = db.query(models.BlockedUser).filter(models.BlockedUser.blocker_id == current_user.id).all()
     return {"blocked": [r.blocked_phone for r in rows]}
 
 
@@ -507,7 +575,8 @@ def get_languages():
 
 # ───────────────────────── CALL ─────────────────────────
 
-@app.post("/call/initiate", response_model=schemas.CallResponse)
+@app.post("/call/initiate", response_model=schemas.CallResponse,
+          dependencies=[ratelimit.per_user("call", 6, 60), ratelimit.per_user("call_day", 300, 86400)])
 async def initiate_call(
     payload: schemas.InitiateCallRequest,
     current_user: models.User = Depends(get_current_user),
@@ -516,63 +585,71 @@ async def initiate_call(
     if not is_available(payload.caller_language):
         raise HTTPException(400, unavailable_message(payload.caller_language))
     callee_phone = normalize_phone(payload.callee_phone)
-    callee = db.query(models.User).filter(models.User.phone == callee_phone).first()
-    if not callee:
-        raise HTTPException(404, "No LangCall user found with that phone number")
-    if callee.id == current_user.id:
-        raise HTTPException(400, "You cannot call yourself")
 
-    # Check if callee has blocked the caller
-    caller_phone = current_user.phone or ""
-    if caller_phone:
-        blocked = db.query(models.BlockedUser).filter(
-            models.BlockedUser.blocker_id == callee.id,
-            models.BlockedUser.blocked_phone == caller_phone,
-        ).first()
-        if blocked:
+    def _create_call() -> dict:
+        # Database work runs off the event loop, so live calls never stall behind it
+        if not current_user.phone:
+            # People are blocked by number: someone without one couldn't be blocked
+            raise HTTPException(400, "Verify your mobile number before making calls.")
+        callee = db.query(models.User).filter(models.User.phone == callee_phone).first()
+        if (not callee or callee.disabled_at is not None
+                or is_blocked(db, callee.id, current_user.phone)):   # blocked looks the same as unknown
             raise HTTPException(404, "No LangCall user found with that phone number")
+        if callee.id == current_user.id:
+            raise HTTPException(400, "You cannot call yourself")
+        if config.BILLING_ENABLED:
+            wallet.give_free_minutes(db, current_user)
+            if (current_user.balance_seconds or 0) <= 0:
+                # 402 tells the app to offer minute packs
+                raise HTTPException(402, "You've used all your minutes. Buy more to make calls "
+                                         "(answering calls is always free).")
+        pending = models.PendingCall(
+            room_id=make_room_id(),
+            caller_id=current_user.id,
+            caller_name=current_user.name,
+            caller_language=payload.caller_language,
+            callee_id=callee.id,
+        )
+        db.add(pending)
+        db.commit()
+        db.refresh(pending)
+        return {"call_id": pending.id, "room_id": pending.room_id, "callee_id": callee.id,
+                "callee_name": callee.name, "callee_language": callee.preferred_language,
+                "from_name": current_user.name, "from_phone": current_user.phone or ""}
 
-    room_id = make_room_id()
-
-    pending = models.PendingCall(
-        room_id=room_id,
-        caller_id=current_user.id,
-        caller_name=current_user.name,
-        caller_language=payload.caller_language,
-        callee_id=callee.id,
-    )
-    db.add(pending)
-    db.commit()
-    db.refresh(pending)
+    call = await run_in_threadpool(_create_call)
 
     # Push real-time notification to callee via notify WebSocket
-    await push_notification(callee.id, {
+    await push_notification(call["callee_id"], {
         "type": "incoming_call",
-        "call_id": pending.id,
-        "room_id": room_id,
-        "from_name": current_user.name,
+        "call_id": call["call_id"],
+        "room_id": call["room_id"],
+        "from_name": call["from_name"],
         "from_language": payload.caller_language,
-        "from_phone": current_user.phone or "",
+        "from_phone": call["from_phone"],
     })
 
     return schemas.CallResponse(
-        room_id=room_id,
-        callee_name=callee.name,
-        callee_language=callee.preferred_language,
-        message=f"Calling {callee.name}…",
+        room_id=call["room_id"],
+        callee_name=call["callee_name"],
+        callee_language=call["callee_language"],
+        message=f"Calling {call['callee_name']}…",
     )
 
 
-@app.get("/call/pending")
+@app.get("/call/pending", dependencies=[ratelimit.per_user("pending", 60, 60)])
 def get_pending_calls(
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Polling fallback — check for unanswered incoming calls."""
+    """Polling fallback — incoming calls that are still ringing."""
+    since = utcnow() - timedelta(seconds=config.ANSWER_WINDOW_SECONDS)
     calls = (
         db.query(models.PendingCall)
         .filter(models.PendingCall.callee_id == current_user.id,
-                models.PendingCall.answered == False)  # noqa: E712
+                models.PendingCall.answered == False,  # noqa: E712
+                models.PendingCall.ended_at.is_(None),
+                models.PendingCall.created_at >= since)
         .order_by(models.PendingCall.created_at.desc())
         .limit(5)
         .all()
@@ -584,7 +661,7 @@ def get_pending_calls(
     ]}
 
 
-@app.post("/call/record")
+@app.post("/call/record", dependencies=[ratelimit.per_user("record", 30, 60)])
 def save_call_record(
     payload: schemas.CallRecordRequest,
     current_user: models.User = Depends(get_current_user),
@@ -598,24 +675,28 @@ def save_call_record(
         raise HTTPException(403, "You can only save calls you took part in")
     if db.query(models.CallRecord).filter(models.CallRecord.room_id == payload.room_id).first():
         return {"status": "already saved"}   # both sides report the same call
+    # Names and languages come from our own records, not from what the app sends
+    callee = db.query(models.User).filter(models.User.id == call.callee_id).first()
+    callee_language = payload.callee_language if is_valid(payload.callee_language) else (
+        callee.preferred_language if callee else "hindi")
     record = models.CallRecord(
-        room_id=payload.room_id,
-        caller_id=payload.caller_id,
-        callee_id=payload.callee_id,
-        caller_name=payload.caller_name,
-        callee_name=payload.callee_name,
-        caller_language=payload.caller_language,
-        callee_language=payload.callee_language,
-        duration_seconds=payload.duration_seconds,
-        status=payload.status,
-        ended_at=datetime.now(timezone.utc),
+        room_id=call.room_id,
+        caller_id=call.caller_id,
+        callee_id=call.callee_id,
+        caller_name=call.caller_name,
+        callee_name=callee.name if callee else payload.callee_name[:60],
+        caller_language=call.caller_language,
+        callee_language=callee_language,
+        duration_seconds=max(0, min(payload.duration_seconds, config.MAX_CALL_MINUTES * 60 + 120)),
+        status=payload.status if payload.status in CALL_STATUSES else "completed",
+        ended_at=utcnow(),
     )
     db.add(record)
     db.commit()
     return {"status": "saved"}
 
 
-@app.get("/call/history")
+@app.get("/call/history", dependencies=[ratelimit.per_user("history", 30, 60)])
 def get_call_history(
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -623,19 +704,19 @@ def get_call_history(
     """Return the last 50 calls the current user was part of."""
     records = (
         db.query(models.CallRecord)
-        .filter(
-            (models.CallRecord.caller_id == current_user.id) |
-            (models.CallRecord.callee_id == current_user.id)
-        )
+        .filter((models.CallRecord.caller_id == current_user.id) |
+                (models.CallRecord.callee_id == current_user.id))
         .order_by(models.CallRecord.started_at.desc())
         .limit(50)
         .all()
     )
+    other_ids = {r.callee_id if r.caller_id == current_user.id else r.caller_id for r in records}
+    phones = {u.id: u.phone for u in db.query(models.User).filter(models.User.id.in_(other_ids)).all()} \
+        if other_ids else {}
     result = []
     for r in records:
         is_caller = r.caller_id == current_user.id
         other_id = r.callee_id if is_caller else r.caller_id
-        other_user = db.query(models.User).filter(models.User.id == other_id).first()
         result.append({
             "id": r.id,
             "room_id": r.room_id,
@@ -646,12 +727,12 @@ def get_call_history(
             "duration_seconds": r.duration_seconds,
             "status": r.status or "completed",
             "started_at": r.started_at.isoformat() if r.started_at else "",
-            "other_phone": other_user.phone if other_user else None,
+            "other_phone": phones.get(other_id),
         })
     return {"history": result}
 
 
-@app.post("/call/answer/{call_id}")
+@app.post("/call/answer/{call_id}", dependencies=[ratelimit.per_user("answer", 30, 60)])
 def answer_call(
     call_id: int,
     current_user: models.User = Depends(get_current_user),
@@ -663,9 +744,175 @@ def answer_call(
     ).first()
     if not call:
         raise HTTPException(404, "Call not found")
+    created = call.created_at.replace(tzinfo=timezone.utc) if call.created_at.tzinfo is None else call.created_at
+    if call.ended_at is not None or utcnow() - created > timedelta(seconds=config.ANSWER_WINDOW_SECONDS):
+        raise HTTPException(410, "This call has ended.")
     call.answered = True
     db.commit()
     return {"room_id": call.room_id, "caller_language": call.caller_language}
+
+
+@app.post("/call/decline/{call_id}", status_code=204, dependencies=[ratelimit.per_user("decline", 30, 60)])
+async def decline_call(
+    call_id: int,
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """The callee pressed Decline: the caller is told at once instead of ringing out."""
+    def _decline():
+        call = db.query(models.PendingCall).filter(
+            models.PendingCall.id == call_id,
+            models.PendingCall.callee_id == current_user.id,
+        ).first()
+        if not call:
+            raise HTTPException(404, "Call not found")
+        if call.answered or call.ended_at is not None:
+            return None
+        call.ended_at = utcnow()
+        db.commit()
+        return call.room_id
+
+    room_id = await run_in_threadpool(_decline)
+    if room_id:
+        logger.info(f"Room {room_id}: declined by the callee")
+        await _send(rooms.get(room_id, {}).get("user_a"),
+                    {"type": "call_declined", "msg": f"{current_user.name} can't take your call right now"})
+    return Response(status_code=204)
+
+
+def _stop_ringing(room_id: str) -> Optional[dict]:
+    """Marks an unanswered call as over. Returns who to tell (the callee), or None if it was
+    already answered or over. Runs in a thread."""
+    with SessionLocal() as db:
+        call = db.query(models.PendingCall).filter(models.PendingCall.room_id == room_id).first()
+        if not call or call.answered or call.ended_at is not None:
+            return None
+        call.ended_at = utcnow()
+        db.commit()
+        return {"callee_id": call.callee_id, "call_id": call.id}
+
+
+async def _caller_gave_up(room_id: str, reason: str):
+    """The caller hung up, or nobody answered: the callee's phone stops ringing."""
+    stopped = await run_in_threadpool(_stop_ringing, room_id)
+    if stopped:
+        logger.info(f"Room {room_id}: stopped ringing ({reason})")
+        await push_notification(stopped["callee_id"], {"type": "call_cancelled", "call_id": stopped["call_id"],
+                                                       "room_id": room_id, "reason": reason})
+
+
+# ───────────────────────── MINUTES ─────────────────────────
+
+def _wallet_view(db: Session, user: models.User) -> dict:
+    return {
+        "balance_seconds": max(user.balance_seconds or 0, 0),
+        "billing_enabled": config.BILLING_ENABLED,
+        "free_minutes": config.FREE_MINUTES,
+        "packs": [{"product_id": product, "minutes": minutes} for product, minutes in config.MINUTE_PACKS.items()],
+        "purchases_enabled": bool(config.GOOGLE_PLAY_SERVICE_ACCOUNT),
+        "test_credits": config.WALLET_TEST_CREDITS,
+        # The app hands this to Google Play with each purchase; it must come back on the purchase
+        "play_account_id": wallet.play_account_id(user.id),
+        "history": wallet.history(db, user.id),
+    }
+
+
+@app.get("/wallet", dependencies=[ratelimit.per_user("wallet", 60, 60)])
+def get_wallet(current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    wallet.give_free_minutes(db, current_user)
+    return _wallet_view(db, current_user)
+
+
+@app.post("/wallet/google-play", dependencies=[ratelimit.per_user("purchase", 20, 60)])
+def add_play_purchase(
+    payload: schemas.PlayPurchaseRequest,
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Adds the minutes of a Google Play purchase once Google confirms it was paid for, by this
+    account. Sending the same purchase again is safe (the app does, if it closed before hearing
+    back): it only ever counts once. 202 = still being paid (pending); nothing added yet."""
+    wallet.give_free_minutes(db, current_user)
+    minutes = config.MINUTE_PACKS.get(payload.product_id)
+    if minutes is None:
+        raise HTTPException(400, "That minute pack isn't on sale any more.")
+    ref = "gp:" + hashlib.sha256(payload.purchase_token.encode()).hexdigest()
+    done = db.query(models.WalletEntry).filter(models.WalletEntry.kind == "purchase",
+                                               models.WalletEntry.ref == ref).first()
+    if done is not None:
+        if done.user_id != current_user.id:
+            raise HTTPException(409, "This purchase has already been used.")
+        play_billing.consume(payload.product_id, payload.purchase_token)   # in case that failed last time
+        return {**_wallet_view(db, current_user), "added_seconds": 0, "already_added": True}
+    try:
+        purchase = play_billing.verify(payload.product_id, payload.purchase_token,
+                                       wallet.play_account_id(current_user.id))
+    except play_billing.NotConfigured:
+        raise HTTPException(503, "Buying minutes isn't set up on the server yet. Your payment is safe: "
+                                 "the minutes will be added once it is.")
+    except play_billing.Unavailable:
+        raise HTTPException(503, "Couldn't confirm the payment with Google Play just now. It's safe: "
+                                 "open Minutes again in a little while and they'll be added.",
+                            headers={"Retry-After": "30"})
+    except play_billing.Pending:
+        return JSONResponse({"pending": True, "detail": "Your payment is still going through. The minutes "
+                                                        "will be added as soon as it completes."},
+                            status_code=202)
+    except play_billing.Rejected as e:
+        raise HTTPException(400, str(e))
+
+    total = minutes * purchase.quantity
+    label = f"Bought {total} minutes" + (" (test purchase)" if purchase.test else "")
+    added = wallet.credit(db, current_user, "purchase", total * 60, label, ref=ref)
+    play_billing.consume(payload.product_id, payload.purchase_token)
+    if added:
+        logger.info(f"Purchase: user {current_user.id} +{total} min, {payload.product_id}"
+                    f"{' (test)' if purchase.test else ''}, order {purchase.order_id}")
+    return {**_wallet_view(db, current_user), "added_seconds": total * 60 if added else 0,
+            "already_added": not added}
+
+
+@app.post("/wallet/test-credit", dependencies=[ratelimit.per_user("test_credit", 10, 60)])
+def add_test_minutes(
+    payload: schemas.TestCreditRequest,
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Development only (WALLET_TEST_CREDITS; the server refuses to start with it in production):
+    adds minutes without paying, to try calls and the Minutes screen without Google Play."""
+    if not config.WALLET_TEST_CREDITS:
+        raise HTTPException(404, "Not Found")
+    wallet.give_free_minutes(db, current_user)
+    wallet.credit(db, current_user, "test", payload.minutes * 60, f"{payload.minutes} test minutes")
+    return _wallet_view(db, current_user)
+
+
+# ───────────────────────── WEBSOCKET AUTH ─────────────────────────
+
+def _ws_allowed(websocket: WebSocket, name: str, user_id: Optional[int]) -> bool:
+    """Connection-attempt limits: per IP before sign-in is known, per user after."""
+    allowed, _ = ratelimit.limiter.hit(f"{name}:ip:{ratelimit.client_ip(websocket)}", 240, 60)
+    if allowed and user_id is not None:
+        allowed, _ = ratelimit.limiter.hit(f"{name}:user:{user_id}", 30, 60)
+    return allowed
+
+
+def _ws_user(token: Optional[str], room_id: Optional[str] = None):
+    """(user_id, preferred_language, may_join_room) for a WebSocket token. Runs in a thread."""
+    with SessionLocal() as db:
+        user = user_from_token(token, db)
+        if user is None:
+            return None, None, False
+        if room_id is None:
+            return user.id, user.preferred_language, True
+        # Only the caller and callee of this call may enter its room, and only while it can still be going on
+        since = utcnow() - timedelta(minutes=config.MAX_CALL_MINUTES + 10)
+        participant = db.query(models.PendingCall).filter(
+            models.PendingCall.room_id == room_id,
+            (models.PendingCall.caller_id == user.id) | (models.PendingCall.callee_id == user.id),
+            models.PendingCall.created_at >= since,
+        ).first() is not None
+        return user.id, user.preferred_language, participant
 
 
 # ───────────────────────── NOTIFY WEBSOCKET ─────────────────────────
@@ -676,15 +923,24 @@ async def notify_ws(
     token: Optional[str] = Query(default=None),
 ):
     """Persistent connection for incoming call notifications (no room needed)."""
-    with SessionLocal() as db:
-        user = user_from_token(token, db)
-        user_id = user.id if user else None
+    user_id, _, _ = await run_in_threadpool(_ws_user, websocket_token(websocket.headers, token))
     if user_id is None:   # bad, expired, or revoked (logged-out) token
         await websocket.close(code=4001)
         return
+    if not _ws_allowed(websocket, "ws_notify", user_id):
+        await websocket.close(code=4029)
+        return
 
     await websocket.accept()
+    previous = notify_sockets.get(user_id)
     notify_sockets[user_id] = websocket
+    if previous is not None and previous is not websocket:
+        try:
+            # The app reconnected (or the account signed in elsewhere): drop the old connection.
+            # 4000 tells that app not to reconnect, so two phones don't take turns kicking each other off.
+            await previous.close(code=4000)
+        except Exception:
+            pass
     logger.info(f"Notify socket connected: user {user_id}")
 
     try:
@@ -695,8 +951,12 @@ async def notify_ws(
                 await websocket.send_text("pong")
     except WebSocketDisconnect:
         pass
+    except Exception as e:
+        logger.info(f"Notify socket for user {user_id} ended ({type(e).__name__})")
     finally:
-        notify_sockets.pop(user_id, None)
+        # Only remove it if it is still ours: after a reconnect the new socket is registered
+        if notify_sockets.get(user_id) is websocket:
+            notify_sockets.pop(user_id, None)
         logger.info(f"Notify socket disconnected: user {user_id}")
 
 
@@ -719,7 +979,7 @@ async def _send(ws: Optional[WebSocket], payload: dict):
 async def run_pipeline(audio_bytes: bytes, speaker_lang: str, target_lang: str, target_ws: WebSocket,
                        speaker_ws: Optional[WebSocket] = None):
     """One finished sentence: speech → text → translated text → speech for the listener."""
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     t0 = time.monotonic()
     transcript = await loop.run_in_executor(executor, transcribe_audio, audio_bytes, speaker_lang)
     t_stt = time.monotonic()
@@ -731,22 +991,124 @@ async def run_pipeline(audio_bytes: bytes, speaker_lang: str, target_lang: str, 
     t_tr = time.monotonic()
     if translated is None:
         # Never read the untranslated sentence aloud in the listener's voice — show it instead
-        payload = {"type": "audio", "original": transcript, "translated": "",
-                   "audio_b64": "", "error": "translation_unavailable"}
-    else:
-        audio_out = await loop.run_in_executor(executor, synthesize_speech, translated, target_lang)
-        payload = {
-            "type": "audio",
-            "original": transcript,
-            "translated": translated,
-            "audio_b64": base64.b64encode(audio_out).decode() if audio_out else "",
-        }
+        await _send(target_ws, {"type": "audio", "original": transcript, "translated": "",
+                                "audio_b64": "", "error": "translation_unavailable"})
+        await _send(speaker_ws, {"type": "you_said", "original": transcript, "translated": ""})
+        logger.info(f"[PIPELINE] {speaker_lang}→{target_lang} {len(audio_bytes) / 32000:.1f}s audio: "
+                    f"stt {t_stt - t0:.2f}s, translation failed")
+        return
+    # The words go out first: the listener reads them while the voice is being made, and the
+    # speaker sees at once what was understood
+    await _send(target_ws, {"type": "caption", "original": transcript, "translated": translated})
+    await _send(speaker_ws, {"type": "you_said", "original": transcript, "translated": translated})
+    audio_out = await loop.run_in_executor(executor, synthesize_speech, translated, target_lang)
     logger.info(
         f"[PIPELINE] {speaker_lang}→{target_lang} {len(audio_bytes) / 32000:.1f}s audio: "
         f"stt {t_stt - t0:.2f}s, translate {t_tr - t_stt:.2f}s, tts {time.monotonic() - t_tr:.2f}s"
     )
-    await _send(target_ws, payload)
-    await _send(speaker_ws, {"type": "you_said", "original": transcript, "translated": payload["translated"]})
+    await _send(target_ws, {
+        "type": "audio",
+        "original": transcript,
+        "translated": translated,
+        "audio_b64": base64.b64encode(audio_out).decode() if audio_out else "",
+    })
+
+
+async def _end_call(room_id: str, reason: str, messages: dict):
+    """The server ends the call: each person is told why (messages: user id → text, "*" for
+    anyone else), then disconnected."""
+    room = rooms.get(room_id)
+    if not room:
+        return
+    for slot in ("user_a", "user_b"):
+        ws = room.get(slot)
+        if ws is None:
+            continue
+        await _send(ws, {"type": "call_ended", "reason": reason,
+                         "msg": messages.get(room.get(f"uid_{slot}"), messages["*"])})
+        try:
+            await ws.close(code=1000)
+        except Exception:
+            pass
+
+
+def _call_payer(room_id: str) -> Optional[tuple]:
+    """(caller's user id, caller's name, history label) for a call. Runs in a thread."""
+    with SessionLocal() as db:
+        call = db.query(models.PendingCall).filter(models.PendingCall.room_id == room_id).first()
+        if call is None:
+            return None
+        callee = db.query(models.User).filter(models.User.id == call.callee_id).first()
+        return call.caller_id, call.caller_name, f"Call to {callee.name if callee else 'someone'}"
+
+
+def _both_connected(room: dict) -> bool:
+    return room.get("user_a") is not None and room.get("user_b") is not None
+
+
+def _time_left(seconds: int) -> str:
+    return "1 minute" if seconds >= 50 else f"{seconds} seconds"
+
+
+async def _run_call(room_id: str):
+    """Runs from the moment both people are connected until the call is over.
+
+    The caller pays for every second both are connected (wallet.CallMeter counts them; they are
+    taken off every BILLING_TICK_SECONDS, so a server restart loses at most that much). The call
+    ends when the caller's minutes run out, with a warning a minute before, or at MAX_CALL_MINUTES
+    so one forgotten call can't run up speech-service costs.
+    """
+    started = time.monotonic()
+    limit = config.MAX_CALL_MINUTES * 60
+    meter = None
+    payer_name = ""
+    if config.BILLING_ENABLED:
+        payer = await run_in_threadpool(_call_payer, room_id)
+        room = rooms.get(room_id)
+        if payer is None or room is None:
+            return
+        payer_id, payer_name, label = payer
+        meter = wallet.CallMeter(payer_id, label)
+        meter.update(_both_connected(room))
+        room["meter"] = meter     # the call's sockets keep it told who is connected
+    warned = False
+    while True:
+        room = rooms.get(room_id)
+        if room is None:
+            return
+        wait = float(config.BILLING_TICK_SECONDS)
+        left = None
+        if meter is not None:
+            seconds = meter.take()
+            try:
+                left = await run_in_threadpool(wallet.charge_call, meter.payer_id, room_id, seconds, meter.label)
+            except Exception as e:     # database unreachable for a moment: charge these next time
+                meter.give_back(seconds)
+                logger.error(f"Room {room_id}: couldn't charge the call ({type(e).__name__}: {e})")
+            if rooms.get(room_id) is not room:
+                return            # everyone left while that was being saved (their sockets settle the rest)
+        if left is not None:
+            if left <= 0:
+                logger.info(f"Room {room_id}: the caller's minutes ran out")
+                await _end_call(room_id, "out_of_minutes", {
+                    meter.payer_id: "You've used all your minutes. Buy more to keep calling.",
+                    "*": f"{payer_name}'s minutes ran out. Call them back to keep talking.",
+                })
+                return
+            payer_ws = next((room.get(s) for s in ("user_a", "user_b") if room.get(f"uid_{s}") == meter.payer_id), None)
+            await _send(payer_ws, {"type": "minutes", "seconds_left": left})
+            if left <= config.LOW_BALANCE_SECONDS and not warned:
+                warned = True
+                await _send(payer_ws, {"type": "minutes_low", "seconds_left": left,
+                                       "msg": f"{_time_left(left)} left. Buy more minutes to keep talking."})
+            wait = min(wait, left)    # wake up just as they run out
+        elapsed = time.monotonic() - started
+        if elapsed >= limit:
+            logger.info(f"Room {room_id}: reached the {config.MAX_CALL_MINUTES}-minute limit")
+            await _end_call(room_id, "time_limit", {
+                "*": f"Calls can last up to {config.MAX_CALL_MINUTES} minutes. Call again to keep talking."})
+            return
+        await asyncio.sleep(max(0.2, min(wait, limit - elapsed)))
 
 
 @app.websocket("/ws/{room_id}")
@@ -755,20 +1117,19 @@ async def ws_call(
     room_id: str,
     token: Optional[str] = Query(default=None),
 ):
-    with SessionLocal() as db:
-        user = user_from_token(token, db)
-        user_id = user.id if user else None
-        default_lang = user.preferred_language if user else "hindi"
-        # Only the caller and callee of this call may enter its room
-        is_participant = user_id is not None and db.query(models.PendingCall).filter(
-            models.PendingCall.room_id == room_id,
-            (models.PendingCall.caller_id == user_id) | (models.PendingCall.callee_id == user_id),
-        ).first() is not None
+    if len(room_id) > 64:
+        await websocket.close(code=4003)
+        return
+    user_id, default_lang, is_participant = await run_in_threadpool(
+        _ws_user, websocket_token(websocket.headers, token), room_id)
     if user_id is None:
         await websocket.close(code=4001)
         return
     if not is_participant:
         await websocket.close(code=4003)
+        return
+    if not _ws_allowed(websocket, "ws_call", user_id):
+        await websocket.close(code=4029)
         return
 
     await websocket.accept()
@@ -776,7 +1137,7 @@ async def ws_call(
     try:
         init_raw = await asyncio.wait_for(websocket.receive_text(), timeout=10)
         init = json.loads(init_raw)
-        language = init.get("language") if is_valid(init.get("language", "")) else default_lang
+        language = init.get("language") if is_available(init.get("language", "")) else default_lang
     except Exception:
         await websocket.close(code=4002)
         return
@@ -808,29 +1169,26 @@ async def ws_call(
     room[slot] = websocket
     room[f"lang_{slot}"] = language
     room[f"uid_{slot}"] = user_id
+    if room.get("meter") is not None:
+        room["meter"].update(_both_connected(room))   # back after a network drop: the caller pays again
     logger.info(f"Room {room_id}: {slot} joined ({language})")
     await websocket.send_text(json.dumps({"type": "joined", "slot": slot, "language": language}))
 
+    # "limit_task" also marks a call that connected (as opposed to one that only rang)
+    if _both_connected(room) and "limit_task" not in room:
+        room["limit_task"] = asyncio.create_task(_run_call(room_id))
+
     # Notify the other participant that their peer has arrived
     if slot == "user_b":
-        peer_ws: Optional[WebSocket] = room.get("user_a")
-        if peer_ws:
-            try:
-                await peer_ws.send_text(json.dumps({"type": "peer_joined"}))
-            except Exception:
-                pass
-    elif slot == "user_a":
-        # First user in room — start a 45-second timeout waiting for peer
+        await _send(room.get("user_a"), {"type": "peer_joined"})
+    elif slot == "user_a" and not own_slot:
+        # First user in room — tell them if nobody answers
         async def _timeout_watcher():
-            await asyncio.sleep(45)
+            await asyncio.sleep(config.RING_TIMEOUT_SECONDS)
             current_room = rooms.get(room_id, {})
-            if "user_b" not in current_room and "user_a" in current_room:
-                try:
-                    await current_room["user_a"].send_text(
-                        json.dumps({"type": "call_timeout", "msg": "No answer — call timed out"})
-                    )
-                except Exception:
-                    pass
+            if "user_b" not in current_room and "user_a" in current_room and "limit_task" not in current_room:
+                await _send(current_room["user_a"], {"type": "call_timeout", "msg": "No answer — call timed out"})
+                await _caller_gave_up(room_id, "no_answer")
         asyncio.create_task(_timeout_watcher())
 
     # The phone streams audio continuously; translate whole sentences, one at a time and in
@@ -863,11 +1221,12 @@ async def ws_call(
                 continue   # nobody to talk to yet (still ringing)
             was_speaking = segmenter.in_speech
             for utterance in segmenter.feed(audio_bytes):
-                sentences.put_nowait(utterance)
+                if sentences.qsize() < 20:   # a backlog this long means the services are down
+                    sentences.put_nowait(utterance)
             if segmenter.in_speech and not was_speaking:
                 # Tell the listener a sentence is on its way, so the pause doesn't feel dead
                 await _send(other_ws, {"type": "peer_speaking"})
-                asyncio.get_event_loop().run_in_executor(executor, warm_up)
+                asyncio.get_running_loop().run_in_executor(executor, warm_up)
     except WebSocketDisconnect as e:
         # 1000 = closed normally (End call), 1001 = app closed. Anything else is a network drop:
         # that person may reconnect within seconds, so the call stays up for the other side.
@@ -882,12 +1241,48 @@ async def ws_call(
         if r is not None and r.get(slot) is websocket:
             for key in (slot, f"lang_{slot}", f"uid_{slot}"):
                 r.pop(key, None)
+            meter = r.get("meter")
+            if meter is not None:
+                meter.update(False)    # only one person left: the caller stops paying
             if hung_up:
                 await _send(r.get(other_slot), {"type": "peer_left"})
+                if slot == "user_a" and "limit_task" not in r:
+                    # The caller gave up while it was still ringing (the two never connected)
+                    await _caller_gave_up(room_id, "caller_hung_up")
             if not any(k in r for k in ("user_a", "user_b")):
+                task = r.get("limit_task")
+                if task is not None:
+                    task.cancel()
                 del rooms[room_id]
+                if meter is not None:
+                    owed = meter.take(everything=True)    # the seconds since the last charge
+                    if owed:
+                        await run_in_threadpool(wallet.charge_call, meter.payer_id, room_id, owed, meter.label)
 
+
+# ───────────────────────── HEALTH ─────────────────────────
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "rooms": len(rooms), "online_users": len(notify_sockets)}
+    """Liveness: the process is up and answering."""
+    return {"status": "ok"}
+
+
+def _database_ok() -> bool:
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return True
+    except Exception as e:
+        logger.error(f"Readiness: database unreachable ({type(e).__name__})")
+        return False
+
+
+@app.get("/ready")
+async def ready():
+    """Readiness: the database answers (Render waits for this before sending traffic to a deploy)."""
+    db_ok = await run_in_threadpool(_database_ok)
+    redis_ok = await run_in_threadpool(ratelimit.limiter.ping)
+    body = {"status": "ok" if db_ok else "unavailable", "database": db_ok,
+            "redis": "not configured" if redis_ok is None else redis_ok}
+    return JSONResponse(body, status_code=200 if db_ok else 503)

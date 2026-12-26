@@ -5,7 +5,6 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
-import com.techentrance.languageapp.data.RetrofitClient
 import com.techentrance.languageapp.data.SessionManager
 
 class SplashActivity : AppCompatActivity() {
@@ -19,8 +18,7 @@ class SplashActivity : AppCompatActivity() {
             if (isDark) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
         )
 
-        val session = SessionManager(this)
-        session.serverUrl?.let { RetrofitClient.configure(it) }
+        val session = SessionManager(this)   // (server address: chosen in LangCallApp)
 
         val onboardingDone = appPrefs.getBoolean("onboarding_done", false)
         val target = when {

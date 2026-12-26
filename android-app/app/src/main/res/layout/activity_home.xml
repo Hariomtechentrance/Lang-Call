@@ -97,6 +97,30 @@
                 android:gravity="end|center_vertical"
                 android:orientation="horizontal">
 
+                <!-- Minutes left: opens the Minutes screen (buy more) -->
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnMinutes"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:text="⏱ Minutes"
+                    android:textSize="12sp"
+                    android:textStyle="bold"
+                    android:textAllCaps="false"
+                    android:minWidth="0dp"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="14dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    app:cornerRadius="18dp"
+                    app:backgroundTint="@color/white"
+                    android:textColor="@color/purple_700"
+                    android:contentDescription="Your minutes. Tap to buy more"/>
+
+                <Space
+                    android:layout_width="0dp"
+                    android:layout_height="1dp"
+                    android:layout_weight="1"/>
+
                 <!-- Dark mode toggle -->
                 <ImageButton
                     android:id="@+id/btnDarkMode"

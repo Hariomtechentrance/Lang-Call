@@ -207,7 +207,10 @@ def test_hanging_up_tells_the_other_person(two_users_and_call):
             wb.receive_json()
             assert wa.receive_json()["type"] == "peer_joined"
         # B pressed End (normal close): A's screen must not stay in a dead call
-        assert wa.receive_json() == {"type": "peer_left"}
+        msg = wa.receive_json()
+        while msg.get("type") in ("minutes", "minutes_low"):   # the caller's minutes left, during the call
+            msg = wa.receive_json()
+        assert msg == {"type": "peer_left"}
 
 
 def test_logged_out_token_refused_on_websockets(two_users_and_call):
@@ -278,14 +281,26 @@ def test_punjabi_gets_its_own_voice(monkeypatch):
     import tts_service
     calls = []
 
-    class FakeTTS:
-        def __init__(self, text, lang, slow, lang_check):
-            calls.append((lang, lang_check))
+    def fake_speak(text, lang_code):
+        calls.append(lang_code)
+        return b"mp3"
 
-        def write_to_fp(self, fp):
-            fp.write(b"mp3")
-
-    monkeypatch.setattr(tts_service, "gTTS", FakeTTS)
+    monkeypatch.setattr(tts_service, "_speak", fake_speak)
     assert tts_service.synthesize_speech("ਸਤ ਸ੍ਰੀ ਅਕਾਲ", "punjabi") == b"mp3"
     # gTTS's own list lacks Punjabi; with its check on, the app fell back to a Hindi voice
-    assert calls == [("pa", False)]
+    assert calls == ["pa"]
+
+
+@needs_emulator
+def test_otp_sign_up_comes_with_free_minutes_once_per_number():
+    import config
+    phone = rand_phone()
+    first = exchange(fe.sign_in_phone(phone)["idToken"], name="Ravi", preferred_language="kannada").json()
+    assert first["user"]["balance_seconds"] == config.FREE_MINUTES * 60
+    # A Google account that never verified a number has none, until it links one
+    google = exchange(fe.sign_in_google(uniq("sub"), f"{uniq()}@gmail.com")["idToken"]).json()
+    assert google["user"]["balance_seconds"] == 0
+    # Deleting the account and signing up again with the same number: no second batch
+    assert client.delete("/users/me", headers=auth(first["access_token"])).status_code == 204
+    again = exchange(fe.sign_in_phone(phone)["idToken"], name="Ravi", preferred_language="kannada").json()
+    assert again["user"]["balance_seconds"] == 0

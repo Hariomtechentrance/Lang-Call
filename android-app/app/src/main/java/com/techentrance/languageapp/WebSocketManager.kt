@@ -22,9 +22,18 @@ class WebSocketManager(
     private val onYouSaid: (String, String) -> Unit = { _, _ -> },
     /** The other person ended the call. */
     private val onPeerLeft: () -> Unit = {},
+    /** The server ended the call; the message says why. Reason: time_limit | out_of_minutes. */
+    private val onCallEnded: (msg: String, reason: String) -> Unit = { _, _ -> },
+    /** Caller only: minutes left on this call (seconds), with a warning text in the last minute. */
+    private val onMinutes: (secondsLeft: Int, warning: String?) -> Unit = { _, _ -> },
+    /** The other person's sentence and its translation, ahead of the translated voice. */
+    private val onCaption: (String, String) -> Unit = { _, _ -> },
+    /** The person you are calling pressed Decline; the message says so. */
+    private val onCallDeclined: (String) -> Unit = {},
     private val onError: (String) -> Unit,
 ) {
     private val TAG = "WebSocketManager"
+    private val SERVER_RESTART_CODES = setOf(1001, 1011, 1012, 1013)
     private var webSocket: WebSocket? = null
     private var reconnectAttempts = 0
     private val maxReconnectAttempts = 4
@@ -55,8 +64,11 @@ class WebSocketManager(
     }
 
     private fun openSocket() {
-        val url = "$wsBaseUrl/ws/$roomId?token=$token"
-        val request = Request.Builder().url(url).build()
+        // Token in a header, not the URL: URLs end up in proxy and server logs
+        val request = Request.Builder()
+            .url("$wsBaseUrl/ws/$roomId")
+            .header("Authorization", "Bearer $token")
+            .build()
 
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
 
@@ -77,6 +89,11 @@ class WebSocketManager(
                     "call_timeout" -> onCallTimeout()
                     "peer_speaking" -> onPeerSpeaking()
                     "peer_left" -> onPeerLeft()
+                    "call_ended" -> onCallEnded(json.optString("msg", "The call has ended"), json.optString("reason"))
+                    "minutes" -> onMinutes(json.optInt("seconds_left"), null)
+                    "minutes_low" -> onMinutes(json.optInt("seconds_left"), json.optString("msg"))
+                    "call_declined" -> onCallDeclined(json.optString("msg", "They can't take your call right now"))
+                    "caption" -> onCaption(json.optString("original"), json.optString("translated"))
                     "you_said" -> onYouSaid(json.optString("original"), json.optString("translated"))
                     "audio" -> {
                         onTranscriptReceived(
@@ -95,6 +112,9 @@ class WebSocketManager(
 
             override fun onClosing(ws: WebSocket, code: Int, reason: String) {
                 ws.close(1000, null)
+                // 1001/1011/1012/1013 = the server is restarting (e.g. a new version going live):
+                // reconnect, and the call carries on. 1000 and 4xxx = it ended the call on purpose.
+                if (!destroyed && code in SERVER_RESTART_CODES) scheduleReconnect("Server restarted")
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {

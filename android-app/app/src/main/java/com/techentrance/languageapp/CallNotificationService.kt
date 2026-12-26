@@ -14,6 +14,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import com.techentrance.languageapp.auth.SessionRefresher
 import com.techentrance.languageapp.data.RetrofitClient
 import com.techentrance.languageapp.data.SessionManager
 import kotlinx.coroutines.*
@@ -37,6 +38,14 @@ class CallNotificationService : Service() {
         const val ACTION_ACCEPT = "com.techentrance.languageapp.ACCEPT_CALL"
         const val ACTION_DECLINE = "com.techentrance.languageapp.DECLINE_CALL"
         const val ACTION_STOP_RINGTONE = "com.techentrance.languageapp.STOP_RINGTONE"
+        /** The caller hung up, or it rang out: the ringing screen closes. */
+        const val ACTION_CALL_CANCELLED = "com.techentrance.languageapp.CALL_CANCELLED"
+        const val CHANNEL_MISSED_ID = "langcall_missed"
+        const val NOTIF_ID_MISSED = 1003
+
+        private const val REPLACED_CODE = 4000
+        private const val MIN_RECONNECT_MS = 2_000L
+        private const val MAX_RECONNECT_MS = 60_000L
 
         /** Opens the call (answers it) from the extras of a ringing intent. */
         fun answerIntent(context: Context, ringing: Intent): Intent? {
@@ -60,13 +69,44 @@ class CallNotificationService : Service() {
     private var ringtone: Ringtone? = null
     private var vibrator: Vibrator? = null
 
+    /** The call ringing right now (-1 = none), so a late "caller hung up" for an old call is ignored. */
+    @Volatile private var ringingCallId = -1
+    @Volatile private var ringingFrom = ""
+
     private val stopAlarmReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             stopAlarm()
+            val callId = intent.getIntExtra(EXTRA_CALL_ID, -1).takeIf { it != -1 } ?: ringingCallId
+            ringingCallId = -1
             if (intent.action == ACTION_DECLINE) {
                 getSystemService(NotificationManager::class.java).cancel(NOTIF_ID_CALL)
+                // Tell the caller now, instead of letting them ring out for 45 seconds
+                val token = session.bearerToken
+                if (callId != -1) scope.launch {
+                    runCatching { RetrofitClient.api.declineCall(token, callId) }
+                }
             }
         }
+    }
+
+    private fun onCallerGaveUp(callId: Int, reason: String) {
+        if (callId != ringingCallId) return     // not the call that is ringing (already answered, or old)
+        ringingCallId = -1
+        stopAlarm()
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.cancel(NOTIF_ID_CALL)
+        sendBroadcast(Intent(ACTION_CALL_CANCELLED).putExtra(EXTRA_CALL_ID, callId).setPackage(packageName))
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, CallHistoryActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        manager.notify(NOTIF_ID_MISSED, NotificationCompat.Builder(this, CHANNEL_MISSED_ID)
+            .setSmallIcon(android.R.drawable.sym_call_missed)
+            .setContentTitle("Missed LangCall from $ringingFrom")
+            .setContentText(if (reason == "no_answer") "You didn't answer in time" else "They hung up before you answered")
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build())
     }
 
     private val client = OkHttpClient.Builder()
@@ -102,15 +142,25 @@ class CallNotificationService : Service() {
         }
     }
 
+    private var stopped = false
+    private var pingJob: Job? = null
+    private var reconnectDelayMs = MIN_RECONNECT_MS
+
     private fun connectNotifySocket() {
-        val token = session.token ?: return
-        val url = "${RetrofitClient.WS_BASE_URL}/notify?token=$token"
-        val request = Request.Builder().url(url).build()
+        if (stopped) return
+        val token = session.token ?: run { stopSelf(); return }
+        // Token in a header, not the URL: URLs end up in proxy and server logs
+        val request = Request.Builder()
+            .url("${RetrofitClient.WS_BASE_URL}/notify")
+            .header("Authorization", "Bearer $token")
+            .build()
 
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
                 Log.d(TAG, "Notify socket connected")
-                scope.launch {
+                reconnectDelayMs = MIN_RECONNECT_MS
+                pingJob?.cancel()
+                pingJob = scope.launch {
                     while (isActive) {
                         delay(25_000)
                         ws.send("ping")
@@ -122,23 +172,57 @@ class CallNotificationService : Service() {
                 // The server answers keep-alive pings with a plain "pong": not JSON, nothing to do.
                 // (Parsing it used to throw, which dropped this socket and missed calls for 5 s.)
                 val json = runCatching { JSONObject(text) }.getOrNull() ?: return
-                if (json.optString("type") == "incoming_call") {
-                    val roomId = json.optString("room_id")
-                    val callId = json.optInt("call_id")
-                    val fromName = json.optString("from_name")
-                    val fromLang = json.optString("from_language")
-                    showIncomingCallNotification(callId, roomId, fromName, fromLang)
+                when (json.optString("type")) {
+                    "incoming_call" -> {
+                        val roomId = json.optString("room_id")
+                        val callId = json.optInt("call_id")
+                        val fromName = json.optString("from_name")
+                        val fromLang = json.optString("from_language")
+                        ringingCallId = callId
+                        ringingFrom = fromName
+                        showIncomingCallNotification(callId, roomId, fromName, fromLang)
+                    }
+                    "call_cancelled" -> onCallerGaveUp(json.optInt("call_id", -1), json.optString("reason"))
                 }
+            }
+
+            override fun onClosing(ws: WebSocket, code: Int, reason: String) {
+                ws.close(1000, null)
+                pingJob?.cancel()
+                // 4000 = this account connected again from somewhere else (that connection gets the
+                // calls now). Anything else — e.g. the server restarting for an update — reconnect.
+                if (code != REPLACED_CODE) reconnectSoon(token, refusedSession = false)
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 Log.e(TAG, "Notify socket failed: ${t.message}")
-                scope.launch {
-                    delay(5000)
-                    connectNotifySocket()
-                }
+                pingJob?.cancel()
+                // The server refuses the handshake with 403 when the session expired or was revoked
+                reconnectSoon(token, refusedSession = response?.code == 403)
             }
         })
+    }
+
+    private fun reconnectSoon(usedToken: String, refusedSession: Boolean) {
+        if (stopped) return
+        scope.launch {
+            if (refusedSession) {
+                val fresh = try {
+                    SessionRefresher.refreshBlocking(this@CallNotificationService, usedToken)
+                } catch (e: java.io.IOException) {
+                    "offline"   // can't check right now: keep the session, try again after the delay
+                }
+                if (fresh == null) {
+                    SessionRefresher.signOut(this@CallNotificationService, SessionRefresher.SESSION_ENDED)
+                    stopSelf()
+                    return@launch
+                }
+            }
+            delay(reconnectDelayMs)
+            // 2 s, 4 s, 8 s … up to a minute, so a server outage isn't hammered by every phone at once
+            reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(MAX_RECONNECT_MS)
+            connectNotifySocket()
+        }
     }
 
     private fun showIncomingCallNotification(callId: Int, roomId: String, fromName: String, fromLang: String) {
@@ -237,6 +321,11 @@ class CallNotificationService : Service() {
             manager.createNotificationChannel(it)
         }
 
+        NotificationChannel(CHANNEL_MISSED_ID, "Missed calls", NotificationManager.IMPORTANCE_DEFAULT).also {
+            it.description = "Calls that stopped ringing before you answered"
+            manager.createNotificationChannel(it)
+        }
+
         val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
         NotificationChannel(CHANNEL_CALL_ID, "Incoming Calls", NotificationManager.IMPORTANCE_HIGH).also {
             it.description = "Incoming LangCall notifications"
@@ -258,6 +347,7 @@ class CallNotificationService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        stopped = true
         super.onDestroy()
         stopAlarm()
         runCatching { unregisterReceiver(stopAlarmReceiver) }

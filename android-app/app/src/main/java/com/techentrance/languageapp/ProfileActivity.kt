@@ -1,17 +1,25 @@
 package com.techentrance.languageapp
 
+import android.content.Intent
 import android.os.Bundle
 import android.view.View
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
+import com.google.firebase.auth.FirebaseAuth
+import com.techentrance.languageapp.auth.AuthFlow
+import com.techentrance.languageapp.db.AppDatabase
 import com.techentrance.languageapp.data.INDIAN_LANGUAGES
 import com.techentrance.languageapp.data.languageAdapter
 import com.techentrance.languageapp.data.RetrofitClient
 import com.techentrance.languageapp.data.SessionManager
 import com.techentrance.languageapp.data.UpdateProfileRequest
 import com.techentrance.languageapp.databinding.ActivityProfileBinding
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 
 class ProfileActivity : AppCompatActivity() {
 
@@ -55,6 +63,7 @@ class ProfileActivity : AppCompatActivity() {
 
     private fun setupActions() {
         binding.btnBack.setOnClickListener { finish() }
+        binding.btnDeleteAccount.setOnClickListener { confirmDeleteAccount() }
 
         binding.btnSavePhone.setOnClickListener {
             // Numbers are only saved after an SMS OTP proves the user owns them
@@ -97,6 +106,47 @@ class ProfileActivity : AppCompatActivity() {
                     binding.tvAccountJoined.text = "Member since: ${user.created_at.take(10)}"
                 }
             } catch (_: Exception) {}
+        }
+    }
+
+    // ── Delete account (Google Play requires this inside the app) ──────────────
+
+    private fun confirmDeleteAccount() {
+        AlertDialog.Builder(this)
+            .setTitle("Delete your account?")
+            .setMessage("This permanently deletes your LangCall account: your name, email, mobile number, " +
+                "settings and the call transcripts saved on this phone. People you have called will see " +
+                "\"Deleted user\" in their call history.\n\nAny minutes you have left are lost, " +
+                "and signing up again doesn't bring back free minutes.\n\nThis cannot be undone.")
+            .setPositiveButton("Delete account") { _, _ -> deleteAccount() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun deleteAccount() {
+        setLoading(true)
+        binding.btnDeleteAccount.isEnabled = false
+        lifecycleScope.launch {
+            try {
+                val resp = RetrofitClient.api.deleteAccount(session.bearerToken)
+                if (!resp.isSuccessful) {
+                    AuthFlow.showError(this@ProfileActivity, AuthFlow.parseError(resp.errorBody()?.string()),
+                        "Couldn't delete your account")
+                    return@launch
+                }
+                // The Firebase sign-in as well. Firebase can insist on a recent sign-in first; the
+                // LangCall account and its data are already gone, so that is not an error for the user.
+                try { FirebaseAuth.getInstance().currentUser?.delete()?.await() } catch (_: Exception) {}
+                runCatching { stopService(Intent(this@ProfileActivity, CallNotificationService::class.java)) }
+                withContext(Dispatchers.IO) { AppDatabase.get(this@ProfileActivity).clearAllTables() }
+                AuthFlow.signOut(this@ProfileActivity)
+                AuthFlow.goToLogin(this@ProfileActivity, "Your LangCall account has been deleted.")
+            } catch (_: Exception) {
+                toast("Can't reach LangCall. Check your internet connection and try again.")
+            } finally {
+                setLoading(false)
+                binding.btnDeleteAccount.isEnabled = true
+            }
         }
     }
 

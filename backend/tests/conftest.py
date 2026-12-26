@@ -17,3 +17,18 @@ os.environ.setdefault("FIREBASE_AUTH_EMULATOR_HOST", "localhost:9099")
 os.environ.setdefault("FIREBASE_PROJECT_ID", "demo-langcall")
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _fresh_rate_limits():
+    """Every test starts with empty rate-limit counters (they all come from one test 'IP')."""
+    import ratelimit
+    import translate_service
+    import tts_service
+    ratelimit.limiter.reset()
+    translate_service._cache.clear()
+    tts_service._cache.clear()
+    yield

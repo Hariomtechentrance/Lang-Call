@@ -30,8 +30,8 @@ android {
         applicationId "com.techentrance.languageapp"
         minSdk 24   // Firebase Auth 25 needs Android 7.0+
         targetSdk 34
-        versionCode 2
-        versionName "1.1"
+        versionCode 4
+        versionName "1.3"
         buildConfigField "boolean", "HAS_FIREBASE_CONFIG", hasFirebaseConfig.toString()
         buildConfigField "String", "SERVER_URL", "\"${serverUrl}\""
     }
@@ -121,4 +121,7 @@ dependencies {
     implementation 'androidx.credentials:credentials:1.6.0'
     implementation 'androidx.credentials:credentials-play-services-auth:1.6.0'
     implementation 'com.google.android.libraries.identity.googleid:googleid:1.1.1'
+
+    // Google Play Billing: minute packs (required for selling in-app on Google Play)
+    implementation 'com.android.billingclient:billing:9.2.1'
 }

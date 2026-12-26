@@ -45,9 +45,12 @@ On Render (dashboard → the `langcall-api` service → **Environment**) add:
 
 The server only needs the project id. It does not need any secret key file.
 
-## 6. After every user has the new app version
-Old app versions use the previous email/password endpoints. Once everyone has updated, add
-`ALLOW_LEGACY_PASSWORD_AUTH` = `false` on Render to switch those endpoints off.
+## 6. Old app versions
+The very first app versions signed in with a LangCall password (`/auth/register`, `/auth/login`).
+In production those endpoints are **off by default**: people on an old version see "Please update
+the app". Their accounts are kept: signing up again with the same verified email (or verifying the
+same mobile number) reconnects them, call history included. To switch the old endpoints back on
+for a while, add `ALLOW_LEGACY_PASSWORD_AUTH` = `true` on Render.
 
 ---
 

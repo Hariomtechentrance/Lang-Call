@@ -111,7 +111,9 @@ def test_listener_gets_translated_voice_and_speaker_sees_what_was_heard(monkeypa
     monkeypatch.setattr(main, "synthesize_speech", lambda text, lang: b"mp3")
     listener, speaker = FakeWS(), FakeWS()
     asyncio.run(main.run_pipeline(b"\x00" * 3200, "hindi", "marathi", listener, speaker_ws=speaker))
-    assert listener.sent == [{"type": "audio", "original": "मेरा नाम रवि है",
+    # the words first (readable while the voice is made), then the voice
+    assert listener.sent == [{"type": "caption", "original": "मेरा नाम रवि है", "translated": "माझे नाव रवी आहे"},
+                             {"type": "audio", "original": "मेरा नाम रवि है",
                               "translated": "माझे नाव रवी आहे", "audio_b64": "bXAz"}]
     assert speaker.sent == [{"type": "you_said", "original": "मेरा नाम रवि है",
                              "translated": "माझे नाव रवी आहे"}]

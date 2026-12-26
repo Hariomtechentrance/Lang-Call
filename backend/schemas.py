@@ -1,5 +1,5 @@
 from typing import Optional
-from pydantic import BaseModel, EmailStr, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from datetime import datetime
 
 
@@ -32,7 +32,7 @@ class UserRegister(BaseModel):
 
 class UserLogin(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(max_length=128)
 
 
 class UserResponse(BaseModel):
@@ -44,15 +44,25 @@ class UserResponse(BaseModel):
     auth_provider: str = "legacy"
     preferred_language: str
     created_at: datetime
+    balance_seconds: int = 0      # minutes left, in seconds (calls you make use them)
+
+    model_config = {"from_attributes": True}
+
+
+class PublicUserResponse(BaseModel):
+    """What one user may see about another: enough to call them, never their email or number."""
+    id: int
+    name: str
+    preferred_language: str
 
     model_config = {"from_attributes": True}
 
 
 class FirebaseLoginRequest(BaseModel):
     """Sent by the app right after any Firebase sign-in (email, Google or phone OTP)."""
-    id_token: str
-    name: Optional[str] = None                 # used when creating a brand-new account
-    preferred_language: Optional[str] = None   # used when creating a brand-new account
+    id_token: str = Field(max_length=8192)
+    name: Optional[str] = Field(default=None, max_length=200)                # for a brand-new account (cut to 60)
+    preferred_language: Optional[str] = Field(default=None, max_length=20)   # for a brand-new account
 
 
 class FirebaseLoginResponse(BaseModel):
@@ -71,15 +81,15 @@ class TokenResponse(BaseModel):
 
 
 class UpdateProfileRequest(BaseModel):
-    name: Optional[str] = None
-    preferred_language: Optional[str] = None
-    phone: Optional[str] = None   # rejected: a phone number can only be added by verifying it with OTP
-    fcm_token: Optional[str] = None
+    name: Optional[str] = Field(default=None, max_length=100)
+    preferred_language: Optional[str] = Field(default=None, max_length=20)
+    phone: Optional[str] = Field(default=None, max_length=32)   # Firebase accounts: rejected, numbers need an OTP
+    fcm_token: Optional[str] = Field(default=None, max_length=4096)
 
 
 class InitiateCallRequest(BaseModel):
-    callee_phone: str          # phone number of person to call
-    caller_language: str       # language the caller speaks
+    callee_phone: str = Field(max_length=32)      # phone number of person to call
+    caller_language: str = Field(max_length=20)   # language the caller speaks
 
 
 class CallResponse(BaseModel):
@@ -90,15 +100,16 @@ class CallResponse(BaseModel):
 
 
 class CallRecordRequest(BaseModel):
-    room_id: str
+    room_id: str = Field(max_length=64)
     caller_id: int
     callee_id: int
-    caller_name: str
-    callee_name: str
-    caller_language: str
-    callee_language: str
+    # Names and languages are taken from the server's own records; these are kept for old apps
+    caller_name: str = Field(max_length=200)
+    callee_name: str = Field(max_length=200)
+    caller_language: str = Field(max_length=20)
+    callee_language: str = Field(max_length=20)
     duration_seconds: int = 0
-    status: str = "completed"   # completed | missed | timeout
+    status: str = Field(default="completed", max_length=20)   # completed | missed | timeout | declined
 
 
 class ChangePasswordRequest(BaseModel):
@@ -115,3 +126,13 @@ class ChangePasswordRequest(BaseModel):
         if not any(c.isalpha() for c in v):
             raise ValueError("New password must contain at least one letter")
         return v
+
+
+class PlayPurchaseRequest(BaseModel):
+    """A Google Play purchase the app just made (or found unfinished): checked with Google first."""
+    product_id: str = Field(max_length=140)
+    purchase_token: str = Field(min_length=10, max_length=4096)
+
+
+class TestCreditRequest(BaseModel):
+    minutes: int = Field(default=10, ge=1, le=120)

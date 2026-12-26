@@ -93,10 +93,13 @@ class HomeActivity : AppCompatActivity() {
         intent.getStringExtra(EXTRA_PREFILL_PHONE)?.let { binding.etCallPhone.setText(it) }
 
         binding.btnCall.setOnClickListener { initiateCall() }
+        binding.btnMinutes.setOnClickListener { startActivity(Intent(this, WalletActivity::class.java)) }
         binding.btnPickContact.setOnClickListener { requestContactsAndPick() }
         binding.btnSavePhone.setOnClickListener { savePhone() }
         binding.btnSaveLanguage.setOnClickListener { saveLanguage() }
         binding.btnSettings.setOnClickListener { showServerUrlDialog() }
+        // Choosing another server is a developer tool: release builds always use the production server
+        binding.btnSettings.visibility = if (BuildConfig.DEBUG) View.VISIBLE else View.GONE
         binding.btnDarkMode.setOnClickListener { toggleDarkMode() }
         binding.btnCallHistory.setOnClickListener { startActivity(Intent(this, CallHistoryActivity::class.java)) }
         binding.btnProfile.setOnClickListener { startActivity(Intent(this, ProfileActivity::class.java)) }
@@ -110,7 +113,37 @@ class HomeActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         // Coming back from phone verification / profile: show the latest number
-        if (::binding.isInitialized && session.isLoggedIn) showPhone(session.userPhone)
+        if (::binding.isInitialized && session.isLoggedIn) {
+            showPhone(session.userPhone)
+            refreshMinutes()   // after a call, or after buying minutes
+        }
+    }
+
+    // ── Minutes ──────────────────────────────────────────────────────────────
+
+    private fun refreshMinutes() {
+        lifecycleScope.launch {
+            try {
+                val resp = RetrofitClient.api.getWallet(session.bearerToken)
+                val w = resp.body() ?: return@launch
+                if (!resp.isSuccessful) return@launch
+                // Server has minutes switched off: calls are free, nothing to show
+                binding.btnMinutes.visibility = if (w.billing_enabled) View.VISIBLE else View.GONE
+                binding.btnMinutes.text = "⏱ ${minutesLeftText(w.balance_seconds)} left"
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun showOutOfMinutes(msg: String) {
+        AlertDialog.Builder(this)
+            .setTitle("You're out of minutes")
+            .setMessage(msg)
+            .setPositiveButton("Buy minutes") { _, _ ->
+                startActivity(Intent(this, WalletActivity::class.java)
+                    .putExtra(WalletActivity.EXTRA_REASON, "You're out of minutes. Buy a pack to make calls (answering stays free)."))
+            }
+            .setNegativeButton("Not now", null)
+            .show()
     }
 
     private fun showPhone(phone: String?) {
@@ -254,11 +287,13 @@ class HomeActivity : AppCompatActivity() {
                         putExtra(CallActivity.EXTRA_CALLEE_ID, calleeId)
                         putExtra(CallActivity.EXTRA_CALLEE_LANGUAGE, call.callee_language)
                     })
+                } else if (resp.code() == 402) {
+                    showOutOfMinutes(parseError(resp.errorBody()?.string()))
                 } else {
                     Toast.makeText(this@HomeActivity, parseError(resp.errorBody()?.string()), Toast.LENGTH_LONG).show()
                 }
             } catch (e: Exception) {
-                Toast.makeText(this@HomeActivity, "Cannot reach server. Check Settings (⚙️).", Toast.LENGTH_LONG).show()
+                Toast.makeText(this@HomeActivity, "Can't reach LangCall. Check your internet connection and try again.", Toast.LENGTH_LONG).show()
             } finally {
                 binding.btnCall.isEnabled = true
                 binding.callProgress.visibility = View.GONE
@@ -271,15 +306,23 @@ class HomeActivity : AppCompatActivity() {
 
     private fun saveLanguage() {
         val language = INDIAN_LANGUAGES[binding.spinnerLanguage.selectedItemPosition]
+        binding.btnSaveLanguage.isEnabled = false
+        val label = binding.btnSaveLanguage.text
+        binding.btnSaveLanguage.text = "Saving…"
         lifecycleScope.launch {
             try {
                 val resp = RetrofitClient.api.updateProfile(session.bearerToken, UpdateProfileRequest(preferred_language = language))
                 if (resp.isSuccessful) {
                     session.userLanguage = language
                     Toast.makeText(this@HomeActivity, "Language saved ✓", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this@HomeActivity, parseError(resp.errorBody()?.string()), Toast.LENGTH_LONG).show()
                 }
             } catch (_: Exception) {
-                Toast.makeText(this@HomeActivity, "Could not save", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@HomeActivity, "Could not save. Check your internet connection.", Toast.LENGTH_SHORT).show()
+            } finally {
+                binding.btnSaveLanguage.isEnabled = true
+                binding.btnSaveLanguage.text = label
             }
         }
     }

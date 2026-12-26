@@ -234,6 +234,16 @@
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
+            <!-- Google Play requires that accounts can be deleted from inside the app -->
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnDeleteAccount"
+                style="@style/Widget.MaterialComponents.Button.TextButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="14dp"
+                android:text="Delete my account"
+                android:textColor="@color/call_end"/>
+
             <ProgressBar
                 android:id="@+id/progressProfile"
                 android:layout_width="wrap_content"

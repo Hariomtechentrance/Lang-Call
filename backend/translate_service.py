@@ -3,31 +3,36 @@
 Free translation endpoints rate-limit by IP address (HTTP 429 "too many requests"),
 so one provider failing must not stop a call. Providers are tried in order; one that
 fails is skipped for a short cool-down so every sentence doesn't wait on it again.
+A provider that is merely slow is raced: after HEDGE_AFTER seconds the next one is asked
+as well and the first good answer wins, so a stalled request never holds a sentence up
+for the whole timeout.
 
 These are free, unofficial endpoints: fine for development and demos. For production
 switch to a paid API with an SLA (Google Cloud Translation or Sarvam AI).
 """
 import logging
+import threading
 import time
+from collections import OrderedDict
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Callable, Dict, List, Optional, Tuple
 
-import requests
 from deep_translator import GoogleTranslator
 
+import config
+import speech_http
 from languages import get_tr_code
 
 logger = logging.getLogger(__name__)
 
 TIMEOUT = 6           # seconds per provider attempt
 COOLDOWN = 60         # seconds to skip a provider after it fails
-
-_session = requests.Session()
-_session.headers["User-Agent"] = "Mozilla/5.0 (LangCall)"
+HEDGE_AFTER = 1.5     # a new sentence normally takes 0.5–1.2 s; past this, ask the next provider too
 
 
 def _google_gtx(text: str, src: str, tgt: str) -> str:
-    r = _session.get(
-        "https://translate.googleapis.com/translate_a/single",
+    r = speech_http.request(
+        "GET", speech_http.TRANSLATE_HOST + "translate_a/single",
         params={"client": "gtx", "sl": src, "tl": tgt, "dt": "t", "q": text},
         timeout=TIMEOUT,
     )
@@ -36,13 +41,26 @@ def _google_gtx(text: str, src: str, tgt: str) -> str:
     return "".join(part[0] for part in r.json()[0] if part and part[0])
 
 
+def _google_dict(text: str, src: str, tgt: str) -> str:
+    """Chrome's translate-selection endpoint: the same translations, served separately."""
+    r = speech_http.request(
+        "GET", "https://clients5.google.com/translate_a/t",
+        params={"client": "dict-chrome-ex", "sl": src, "tl": tgt, "q": text},
+        timeout=TIMEOUT,
+    )
+    r.raise_for_status()
+    data = r.json()      # ["translation"]  (or [["translation", "detected-lang"]])
+    first = data[0] if data else ""
+    return first if isinstance(first, str) else (first[0] if first else "")
+
+
 def _google_web(text: str, src: str, tgt: str) -> str:
     return GoogleTranslator(source=src, target=tgt).translate(text) or ""
 
 
 def _mymemory(text: str, src: str, tgt: str) -> str:
-    r = _session.get(
-        "https://api.mymemory.translated.net/get",
+    r = speech_http.request(
+        "GET", "https://api.mymemory.translated.net/get",
         params={"q": text, "langpair": f"{src}|{tgt}"},
         timeout=TIMEOUT,
     )
@@ -56,25 +74,56 @@ def _mymemory(text: str, src: str, tgt: str) -> str:
 
 PROVIDERS: List[Tuple[str, Callable[[str, str, str], str]]] = [
     ("google-gtx", _google_gtx),
+    ("google-dict", _google_dict),
     ("google-web", _google_web),
     ("mymemory", _mymemory),
 ]
 _skip_until: Dict[str, float] = {}
-_last_used = 0.0
-WARM_FOR = 4          # Google drops idle connections within ~10 s: re-open unless just used
+_pool = ThreadPoolExecutor(max_workers=max(8, config.PIPELINE_WORKERS), thread_name_prefix="translate")
+
+# Short, common phrases ("हाँ", "ठीक है", "धन्यवाद") come up in every call: keep their translation.
+# Only short ones, so the cache holds greetings and replies, not what people tell each other.
+CACHE_MAX_CHARS = 40
+CACHE_SIZE = 2000
+_cache: "OrderedDict[tuple, str]" = OrderedDict()
+_cache_lock = threading.Lock()
 
 
 def warm_up() -> None:
-    """Open the connection to the first provider ahead of time. Called when someone starts
-    speaking, so the TLS handshake (~1 s) is done before their sentence needs translating."""
-    global _last_used
-    if time.monotonic() - _last_used < WARM_FOR or _skip_until.get(PROVIDERS[0][0], 0) > time.monotonic():
-        return
-    try:
-        _session.head("https://translate.googleapis.com/", timeout=TIMEOUT)
-        _last_used = time.monotonic()
-    except Exception:
-        pass
+    """Open the connections to the speech services ahead of time (see speech_http.warm_up)."""
+    speech_http.warm_up()
+
+
+def _first_answer(text: str, src: str, tgt: str) -> Tuple[Optional[str], Optional[str]]:
+    now = time.monotonic()
+    # Providers in their cool-down go last instead of being dropped: if all are cooling, still try
+    queue = sorted(PROVIDERS, key=lambda p: _skip_until.get(p[0], 0) > now)
+    running = {}
+
+    def start_next():
+        name, provider = queue.pop(0)
+        running[_pool.submit(provider, text, src, tgt)] = name
+
+    start_next()
+    while running:
+        done, _ = wait(running, timeout=HEDGE_AFTER if queue else None, return_when=FIRST_COMPLETED)
+        if not done:
+            start_next()           # the one(s) running are slow: race the next provider
+            continue
+        for future in done:
+            name = running.pop(future)
+            try:
+                result = (future.result() or "").strip()
+            except Exception as e:
+                _skip_until[name] = time.monotonic() + COOLDOWN
+                logger.warning(f"[TRANSLATE] {name} failed ({type(e).__name__}: {e}); trying next")
+                result = ""
+            if result:
+                _skip_until.pop(name, None)
+                return name, result
+            if queue:
+                start_next()
+    return None, None
 
 
 def translate_text(text: str, source_language: str, target_language: str) -> Optional[str]:
@@ -88,21 +137,22 @@ def translate_text(text: str, source_language: str, target_language: str) -> Opt
     if src == tgt:
         return text
 
-    global _last_used
-    now = _last_used = time.monotonic()
-    # Providers in their cool-down go last instead of being dropped: if all are cooling, still try
-    ordered = sorted(PROVIDERS, key=lambda p: _skip_until.get(p[0], 0) > now)
-    for name, provider in ordered:
-        try:
-            result = provider(text, src, tgt).strip()
-        except Exception as e:
-            _skip_until[name] = time.monotonic() + COOLDOWN
-            logger.warning(f"[TRANSLATE] {name} failed ({type(e).__name__}: {e}); trying next")
-            continue
-        if result:
-            _skip_until.pop(name, None)
-            logger.info(f"[TRANSLATE] {source_language}→{target_language} via {name}: {result}")
-            return result
+    key = (src, tgt, text.strip())
+    if len(key[2]) <= CACHE_MAX_CHARS:
+        with _cache_lock:
+            if key in _cache:
+                _cache.move_to_end(key)
+                return _cache[key]
 
-    logger.error(f"[TRANSLATE] {source_language}→{target_language}: every provider failed")
-    return None
+    name, result = _first_answer(text, src, tgt)
+    if result is None:
+        logger.error(f"[TRANSLATE] {source_language}→{target_language}: every provider failed")
+        return None
+    if config.LOG_TRANSCRIPTS:   # call content is personal data: off in production
+        logger.info(f"[TRANSLATE] {source_language}→{target_language} via {name}: {result}")
+    if len(key[2]) <= CACHE_MAX_CHARS:
+        with _cache_lock:
+            _cache[key] = result
+            while len(_cache) > CACHE_SIZE:
+                _cache.popitem(last=False)
+    return result

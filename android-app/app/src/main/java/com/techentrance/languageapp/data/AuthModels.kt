@@ -50,6 +50,14 @@ data class UserResponse(
     val created_at: String,
     val phone_verified: Boolean = false,
     val auth_provider: String = "legacy",   // legacy | password | google.com | phone
+    val balance_seconds: Int = 0,           // minutes left, in seconds
+)
+
+/** What the server shows about another user: enough to call them, never their email or number. */
+data class PublicUserResponse(
+    val id: Int,
+    val name: String,
+    val preferred_language: String,
 )
 
 data class TokenResponse(
@@ -114,6 +122,49 @@ data class ChangePasswordResponse(
     val status: String,
     val new_token: String,
 )
+
+/** A minute pack on sale. Its price comes from Google Play (set in Play Console), not from here. */
+data class MinutePack(
+    val product_id: String,
+    val minutes: Int,
+)
+
+/** One change to your minutes: free minutes, a purchase, or a call. */
+data class WalletHistoryItem(
+    val kind: String,      // free | purchase | call | test | adjustment
+    val seconds: Int,      // + added, − used
+    val label: String,     // "Call to Priya", "Bought 30 minutes"
+    val at: String,
+)
+
+data class WalletResponse(
+    val balance_seconds: Int,
+    val billing_enabled: Boolean,
+    val free_minutes: Int,
+    val packs: List<MinutePack>,
+    val purchases_enabled: Boolean,    // false: the server can't check Google Play purchases yet
+    val test_credits: Boolean,         // development server: free test top-ups allowed
+    val play_account_id: String,       // given to Google Play with each purchase
+    val history: List<WalletHistoryItem>,
+    val added_seconds: Int = 0,        // after a purchase: what it added (0 if it was counted before)
+    val already_added: Boolean = false,
+)
+
+data class PlayPurchaseRequest(
+    val product_id: String,
+    val purchase_token: String,
+)
+
+data class TestCreditRequest(
+    val minutes: Int = 10,
+)
+
+/** "12 min", "1 min", "45 sec": what's left, for buttons and the call screen. */
+fun minutesLeftText(seconds: Int): String = when {
+    seconds >= 60 -> "${seconds / 60} min"
+    seconds > 0 -> "$seconds sec"
+    else -> "0 min"
+}
 
 data class BlockedUsersResponse(
     val blocked: List<String>,

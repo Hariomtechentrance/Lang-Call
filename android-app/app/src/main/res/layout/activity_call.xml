@@ -41,6 +41,16 @@
                 android:visibility="gone"
                 android:layout_marginTop="2dp"/>
 
+            <!-- Caller only: minutes left on this call (turns orange in the last minute) -->
+            <TextView
+                android:id="@+id/tvMinutesLeft"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:textColor="#B3FFFFFF"
+                android:textSize="12sp"
+                android:visibility="gone"
+                android:layout_marginTop="2dp"/>
+
             <TextView
                 android:id="@+id/tvLive"
                 android:layout_width="wrap_content"
