@@ -163,7 +163,7 @@ def two_users_and_call():
 
 def test_call_lookup_accepts_local_number_format():
     b = legacy_register(f"{uniq()}@example.com", phone="+919876511122")
-    a = legacy_register(f"{uniq()}@example.com")
+    a = legacy_register(f"{uniq()}@example.com", phone="+919876511133")
     r = client.get("/users/phone/98765 11122", headers=auth(a["access_token"]))
     assert r.status_code == 200 and r.json()["id"] == b["user"]["id"]
 

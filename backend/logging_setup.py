@@ -40,6 +40,10 @@ def configure_logging() -> None:
         logging.getLogger(name).addFilter(redact)
     for handler in logging.getLogger().handlers:
         handler.addFilter(redact)
+    # The latest warnings and errors, for the admin panel's Server page
+    import metrics
+    metrics.recent_logs.addFilter(redact)
+    logging.getLogger().addHandler(metrics.recent_logs)
     # Third-party chatter that adds nothing in production logs
     for name in ("alembic.runtime.plugins", "urllib3.connectionpool"):
         logging.getLogger(name).setLevel(logging.WARNING)

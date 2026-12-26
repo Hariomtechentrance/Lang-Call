@@ -182,7 +182,7 @@ def test_phone_lookups_are_rate_limited():
     r = client.get(f"/users/phone/{rand_phone()}", headers=auth(a["access_token"]))
     assert 1 <= int(r.headers["Retry-After"]) <= 60
     # one user's limit doesn't touch anyone else
-    other = legacy_user()
+    other = legacy_user(phone=rand_phone())
     assert client.get(f"/users/phone/{rand_phone()}", headers=auth(other["access_token"])).status_code == 404
 
 
@@ -284,7 +284,7 @@ def test_oversized_request_is_refused():
 def _boot(env: dict) -> subprocess.CompletedProcess:
     clean = {k: v for k, v in os.environ.items()
              if k not in ("SECRET_KEY", "DATABASE_URL", "FIREBASE_PROJECT_ID", "FIREBASE_AUTH_EMULATOR_HOST",
-                          "APP_ENV", "RENDER")}
+                          "APP_ENV", "RENDER", "REQUIRE_CONSENT")}
     return subprocess.run([sys.executable, "-c", "import config; print('started')"], cwd=BACKEND,
                           env={**clean, **env}, capture_output=True, text=True, timeout=60)
 

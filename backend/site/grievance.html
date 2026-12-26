@@ -1,0 +1,36 @@
+<h1>Grievance Officer and complaints</h1>
+
+<section class="card">
+  <h2>Our {{officer_title}}</h2>
+  <p><strong>{{officer_name}}</strong>, {{officer_title}}<br>
+  {{company}}, {{address}}<br>
+  Email: {{grievance_email}}</p>
+  <p class="small">Appointed under rule 3(2) of the Information Technology (Intermediary Guidelines and
+  Digital Media Ethics Code) Rules, 2021, and to answer questions about personal data under the
+  Digital Personal Data Protection Act, 2023.</p>
+</section>
+
+<h2>How we handle complaints</h2>
+<p>Every complaint gets a ticket number at once: that is our acknowledgement. We then resolve it:</p>
+<ul class="deadlines"><!--DEADLINES--></ul>
+<p>Not satisfied with our decision? You can appeal to the Grievance Appellate Committee at
+<a href="https://gac.gov.in">gac.gov.in</a> within 30 days. For personal data, you may also complain
+to the Data Protection Board of India. For consumer matters: National Consumer Helpline,
+<a href="https://consumerhelpline.gov.in">consumerhelpline.gov.in</a> or 1915.</p>
+<p>Already complained? <a href="/grievance/status">Check your complaint's status</a>.</p>
+
+<h2 id="form">Make a complaint</h2>
+<!--ERROR-->
+<form method="post" action="/grievance" class="form">
+  <label>Your name <input name="name" required maxlength="100" value="{name}" autocomplete="name"></label>
+  <label>Email <input name="email" type="email" maxlength="254" value="{email}" autocomplete="email"></label>
+  <label>Mobile number <input name="phone" type="tel" maxlength="32" value="{phone}" autocomplete="tel" placeholder="10-digit number"></label>
+  <p class="small">Give an email address or a mobile number (or both), so we can reply to you. If it's
+  about your LangCall account, use the number you signed in with.</p>
+  <label>What is it about? <select name="category" required><!--CATEGORIES--></select></label>
+  <label>What happened? <textarea name="description" required minlength="10" maxlength="3000" rows="7"
+    placeholder="Who was involved (their name or number in the app), when, and what you'd like us to do.">{description}</textarea></label>
+  <label class="hp" aria-hidden="true">Leave this empty <input name="website" tabindex="-1" autocomplete="off"></label>
+  <p class="small">We use these details only to handle your complaint (see our <a href="/privacy">Privacy Policy</a>).</p>
+  <button type="submit">Send complaint</button>
+</form>

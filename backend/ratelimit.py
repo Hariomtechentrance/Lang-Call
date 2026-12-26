@@ -8,6 +8,7 @@ for a while.
 Limits are per signed-in user where possible. Limits per IP address are kept generous on purpose:
 Indian mobile carriers put many thousands of phones behind one shared IP address (CGNAT).
 """
+import ipaddress
 import logging
 import math
 import threading
@@ -93,9 +94,44 @@ class RateLimiter:
 limiter = RateLimiter(config.REDIS_URL)
 
 
+_warned_no_ip_header = False
+
+
+def _parse_ip(raw: str):
+    try:
+        return ipaddress.ip_address(raw.strip())
+    except ValueError:
+        return None
+
+
 def client_ip(request) -> str:
-    # Behind Render's proxy, uvicorn (--proxy-headers) puts the real address here
-    return request.client.host if request.client else "unknown"
+    """The caller's address, as a rate-limit key.
+
+    On Render it comes from the header Cloudflare sets (config.CLIENT_IP_HEADERS), not from
+    X-Forwarded-For, which the caller can fill with anything. IPv6 addresses count per /64: one
+    phone connection gets a whole /64, so per-address limits could be dodged by changing address.
+    """
+    global _warned_no_ip_header
+    ip = None
+    for name in config.CLIENT_IP_HEADERS:
+        value = request.headers.get(name)
+        if value:
+            ip = _parse_ip(value.split(",")[0])
+            if ip is not None:
+                break
+    if ip is None and config.CLIENT_IP_HEADERS and not _warned_no_ip_header:
+        _warned_no_ip_header = True
+        logger.warning(f"None of {', '.join(config.CLIENT_IP_HEADERS)} came with a request: per-IP limits "
+                       "use the proxy's address instead. Check CLIENT_IP_HEADER (config.py).")
+    if ip is None and request.client:
+        ip = _parse_ip(request.client.host)
+    if ip is None:
+        return request.client.host if request.client else "unknown"
+    if ip.version == 6:
+        if ip.ipv4_mapped:                  # ::ffff:1.2.3.4 is the IPv4 address 1.2.3.4
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return str(ip)
 
 
 def check(key: str, limit: int, window: int) -> None:

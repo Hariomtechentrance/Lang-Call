@@ -40,6 +40,14 @@ services:
       # The server refuses to start without it: nobody could sign in.
       - key: FIREBASE_PROJECT_ID
         sync: false
+      # Admin panel (https://<your-service>.onrender.com/admin): the email addresses allowed in,
+      # comma-separated, e.g. "you@gmail.com,partner@company.com". Leave empty to switch it off.
+      - key: ADMIN_EMAILS
+        sync: false
+      # The Firebase Web API key for the admin panel's sign-in page (Firebase → Project settings →
+      # General → Your apps → the Web app → apiKey). Not a secret: browsers see it by design.
+      - key: FIREBASE_WEB_API_KEY
+        sync: false
       # Optional: error reports. Create a free project at sentry.io (platform: FastAPI) and paste its DSN.
       - key: SENTRY_DSN
         sync: false
@@ -51,6 +59,49 @@ services:
       # Calls use the caller's minutes. Set to "false" to make every call free (no minutes needed).
       - key: BILLING_ENABLED
         value: "true"
+
+      # ── Launch in India: shown on the Privacy Policy, Terms and Grievance pages ──────────
+      # (docs/INDIA_COMPLIANCE.md). Until they are set the pages show yellow "[… — set X]"
+      # placeholders and the admin panel's Launch checklist stays red. Google Play rejects a
+      # privacy policy without the company's name and contact details.
+      # Registered legal name, e.g. "Techentrance Private Limited"
+      - key: COMPANY_NAME
+        sync: false
+      # Registered office address, one line
+      - key: COMPANY_ADDRESS
+        sync: false
+      # Customer-care email (shown on every page; Consumer Protection (E-Commerce) Rules 2020)
+      - key: SUPPORT_EMAIL
+        sync: false
+      # Optional customer-care phone
+      - key: SUPPORT_PHONE
+        sync: false
+      # Grievance Officer: a named person living in India (IT Rules 2021, rule 3(2))
+      - key: GRIEVANCE_OFFICER_NAME
+        sync: false
+      # Where complaints are sent (default: SUPPORT_EMAIL), e.g. grievance@yourdomain.in
+      - key: GRIEVANCE_EMAIL
+        sync: false
+      # This server's public address, e.g. https://langcall.in — the Play listing links to
+      # PUBLIC_URL/privacy and PUBLIC_URL/delete-account
+      - key: PUBLIC_URL
+        sync: false
+      # Courts for disputes (Terms of Use). Default Bengaluru.
+      - key: COMPANY_CITY
+        value: Bengaluru
+      # Where the server and database run, as stated in the Privacy Policy. Must match the
+      # region above; change both if you move to India (docs/INDIA_COMPLIANCE.md, "Hosting").
+      - key: DATA_LOCATION
+        value: Singapore
+      # Incoming calls by push message (backend/push.py): a Firebase service-account key, the
+      # whole JSON (Firebase → Project settings → Service accounts → Generate new private key).
+      # Without it, phones keep a background connection open instead, which Android 15+ limits
+      # to 6 hours a day — set it before launch.
+      - key: FIREBASE_SERVICE_ACCOUNT
+        sync: false
+      # The app's Google Play page, once it is live (shown on the website's home page)
+      - key: PLAY_STORE_URL
+        sync: false
 
   - type: keyvalue
     name: langcall-redis

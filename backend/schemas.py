@@ -45,6 +45,13 @@ class UserResponse(BaseModel):
     preferred_language: str
     created_at: datetime
     balance_seconds: int = 0      # minutes left, in seconds (calls you make use them)
+    # Must accept the current Terms + Privacy Policy before calling (the app shows its consent
+    # screen); consent_reminder = accepted over a year ago: show the yearly reminder
+    needs_consent: bool = False
+    consent_reminder: bool = False
+    # Calls reach this phone by push message (push.py), so the app needn't keep a background
+    # connection open (its foreground service) just to hear them
+    push_ready: bool = False
 
     model_config = {"from_attributes": True}
 
@@ -63,6 +70,7 @@ class FirebaseLoginRequest(BaseModel):
     id_token: str = Field(max_length=8192)
     name: Optional[str] = Field(default=None, max_length=200)                # for a brand-new account (cut to 60)
     preferred_language: Optional[str] = Field(default=None, max_length=20)   # for a brand-new account
+    existing_only: bool = False   # the website's delete-account page: never create an account (404)
 
 
 class FirebaseLoginResponse(BaseModel):
@@ -136,3 +144,52 @@ class PlayPurchaseRequest(BaseModel):
 
 class TestCreditRequest(BaseModel):
     minutes: int = Field(default=10, ge=1, le=120)
+
+
+class ReportRequest(BaseModel):
+    """Report the other person on a call: abuse | spam | scam | sexual | other."""
+    room_id: str = Field(min_length=1, max_length=64)
+    reason: str = Field(max_length=24)
+    details: Optional[str] = Field(default=None, max_length=500)
+    block: bool = False
+
+
+class ConsentRequest(BaseModel):
+    """Accepting the Terms of Use and Privacy Policy (legal.CONSENT_VERSION) and confirming 18+."""
+    version: str = Field(max_length=40)
+    age_confirmed: bool = False
+    language: Optional[str] = Field(default=None, max_length=8)
+
+
+class GrievanceRequest(BaseModel):
+    """A complaint to the Grievance Officer (from the app; the website posts a form instead)."""
+    name: Optional[str] = Field(default=None, max_length=100)
+    email: Optional[str] = Field(default=None, max_length=254)
+    phone: Optional[str] = Field(default=None, max_length=32)
+    category: str = Field(max_length=24)
+    description: str = Field(max_length=3000)
+
+
+# ── Admin panel ─────────────────────────────────────────────────
+class AdminSessionRequest(BaseModel):
+    id_token: str = Field(min_length=10, max_length=8192)
+
+
+class AdminReason(BaseModel):
+    reason: str = Field(min_length=3, max_length=300)
+
+
+class AdminMinutes(BaseModel):
+    minutes: int = Field(ge=-100000, le=100000)   # + adds, − takes away
+    reason: str = Field(min_length=3, max_length=300)
+
+
+class AdminGrievanceUpdate(BaseModel):
+    status: str = Field(pattern="^(open|in_progress|resolved|rejected)$")
+    response: Optional[str] = Field(default=None, max_length=3000)
+
+
+class AdminReportDecision(BaseModel):
+    status: str = Field(pattern="^(resolved|dismissed)$")
+    suspend: bool = False     # also suspend the reported person (and close their other open reports)
+    note: Optional[str] = Field(default=None, max_length=500)
