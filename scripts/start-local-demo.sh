@@ -3,6 +3,9 @@
 #   • Firebase Auth emulator  (port 9099) — sign-in. No real SMS: OTP codes are printed here.
 #   • LangCall backend        (port 8000) — calls and live translation.
 #
+#   • Admin panel             http://localhost:8000/admin — sign in as admin@langcall.test / admin123
+#     (a login on the local sign-in emulator only; set ADMIN_EMAILS to use other addresses)
+#
 # Usage:  scripts/start-local-demo.sh          Ctrl+C stops everything.
 # Phones need the app built for this Mac:  scripts/build-demo-apk.sh
 # Accounts, call history and logs are kept in ~/.langcall-demo/ between runs. That folder is
@@ -14,6 +17,8 @@ STATE="$HOME/.langcall-demo"
 DATA="$STATE/data"
 VENV="$STATE/venv"
 PROJECT=demo-langcall
+ADMIN_EMAILS="${ADMIN_EMAILS:-admin@langcall.test}"
+ADMIN_PASSWORD=admin123
 mkdir -p "$DATA"
 
 die() { echo "❌ $*" >&2; exit 1; }
@@ -73,6 +78,7 @@ PIDS="$PIDS $!"
 (cd "$ROOT/backend" && exec env \
    DATABASE_URL="sqlite:///$DATA/langcall-demo.db" \
    FIREBASE_AUTH_EMULATOR_HOST=localhost:9099 FIREBASE_PROJECT_ID="$PROJECT" \
+   ADMIN_EMAILS="$ADMIN_EMAILS" \
    "$VENV/bin/uvicorn" main:app --host 0.0.0.0 --port 8000 >"$DATA/backend.log" 2>&1) &
 PIDS="$PIDS $!"
 
@@ -85,6 +91,28 @@ echo
 curl -s -o /dev/null http://localhost:8000/health || die "Backend didn't start — see $DATA/backend.log"
 curl -s -o /dev/null http://localhost:9099/ || die "Sign-in emulator didn't start — see $DATA/firebase.log"
 
+# An admin login on the sign-in emulator for each admin address (email verified, as the panel requires)
+"$VENV/bin/python" - "$PROJECT" "$ADMIN_PASSWORD" ${ADMIN_EMAILS//,/ } <<'PYEOF'
+import json, sys, urllib.request, urllib.error
+project, password, emails = sys.argv[1], sys.argv[2], sys.argv[3:]
+base = "http://localhost:9099/identitytoolkit.googleapis.com/v1"
+def post(path, body, owner=False):
+    req = urllib.request.Request(base + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    if owner:
+        req.add_header("Authorization", "Bearer owner")
+    try:
+        return json.load(urllib.request.urlopen(req))
+    except urllib.error.HTTPError as e:
+        return json.load(e)
+for email in emails:
+    r = post("/accounts:signUp?key=fake-api-key", {"email": email, "password": password})
+    if "localId" not in r:   # already there: find it, and leave a changed password alone
+        r = post(f"/projects/{project}/accounts:lookup", {"email": [email]}, owner=True)
+        r = (r.get("users") or [{}])[0]
+    if r.get("localId"):
+        post(f"/projects/{project}/accounts:update", {"localId": r["localId"], "emailVerified": True}, owner=True)
+PYEOF
+
 cat <<EOF
 
 ✅ LangCall local demo is running on this Mac: $IP
@@ -94,6 +122,8 @@ cat <<EOF
    • Sign in on each phone with "Continue with mobile number".
      No SMS is sent — the code appears below.
    • Calls are made inside the app: enter the other person's number → Call with translation.
+   • Admin panel (on this Mac):  http://localhost:8000/admin
+     Sign in with email $(echo "$ADMIN_EMAILS" | cut -d, -f1)  password $ADMIN_PASSWORD
 
 Live log (Ctrl+C to stop):
 EOF

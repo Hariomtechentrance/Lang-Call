@@ -2,7 +2,10 @@
 # Builds the LangCall app to share with anyone, anywhere: it talks to the server on Render and
 # signs people in with your real Firebase project.
 #
-# Usage:  scripts/build-release-apk.sh [server-address]     default: https://lang-call.onrender.com
+# Usage:  scripts/build-release-apk.sh [--play] [server-address]   default: https://lang-call.onrender.com
+#
+#   --play   build the Android App Bundle (.aab) to upload to Google Play Console, instead of an
+#            .apk to share directly. Play requires bundles; see docs/PLAY_STORE.md.
 #
 # The first run makes the app's signing key, prints its fingerprints and tells you what to set up
 # in Firebase. Keep android-app/keystore.jks and android-app/keystore.properties backed up: every
@@ -10,6 +13,8 @@
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$ROOT/android-app"
+BUNDLE=""
+if [ "${1:-}" = "--play" ]; then BUNDLE=1; shift; fi
 SERVER="${1:-https://lang-call.onrender.com}"
 SERVER="${SERVER%/}"
 PACKAGE="com.techentrance.languageapp"
@@ -146,14 +151,48 @@ else
 "
 fi
 rm -f "$BODY"
+if [ "$CODE" = 200 ] && [ "$(curl -sS -m 30 -o /dev/null -w '%{http_code}' "$SERVER/legal" 2>/dev/null)" != 200 ]; then
+  WARNINGS+="⚠️  $SERVER has no /legal yet (older server code): no Privacy Policy or Terms pages, no
+   consent screen, no complaints. Redeploy the server before you publish — Play needs those pages.
+"
+fi
 
 # ── 4. Build ─────────────────────────────────────────────────────────────────────
 cd "$APP" || exit 1
 . "$ROOT/scripts/_gradle.sh"
+VERSION="$(sed -n 's/^[[:space:]]*versionName "\(.*\)"/\1/p' app/build.gradle)"
+CODE_NUMBER="$(sed -n 's/^[[:space:]]*versionCode \([0-9]*\).*/\1/p' app/build.gradle)"
+
+if [ -n "$BUNDLE" ]; then
+  echo "Building the bundle for Google Play ($SERVER) …"
+  "$GRADLE" bundleRelease -PserverUrl="$SERVER" -q || { echo "❌ Build failed (see above)." >&2; exit 1; }
+  OUT="$APP/app/build/outputs/bundle/release/LangCall-$VERSION.aab"
+  cp app/build/outputs/bundle/release/app-release.aab "$OUT"
+  cat <<EOF
+
+✅ Built: $OUT
+   Server:    $SERVER
+   Firebase:  $PROJECT_ID
+   Version:   $VERSION (versionCode $CODE_NUMBER)
+
+Upload it in Play Console → Test and release → (Internal / Closed testing or Production) →
+Create new release. The first upload turns on Play App Signing: keystore.jks becomes your
+*upload* key and Google signs what phones install with its own key. Then:
+  • Copy the SHA-1 and SHA-256 of Google's app signing key (Play Console → Test and release →
+    App integrity → App signing) into Firebase (Project settings → Your apps → Add fingerprint)
+    and download google-services.json again. Without them, Google and phone-number sign-in
+    fail for everyone who installs from Play.
+  • Every later upload needs a higher versionCode in android-app/app/build.gradle.
+The rest of the Play Console checklist (data safety, content rating, permissions) is in
+docs/PLAY_STORE.md.
+EOF
+  [ -n "$WARNINGS" ] && printf '\n%s' "$WARNINGS"
+  exit 0
+fi
+
 echo "Building the app for $SERVER …"
 "$GRADLE" assembleRelease -PserverUrl="$SERVER" -q || { echo "❌ Build failed (see above)." >&2; exit 1; }
 
-VERSION="$(sed -n 's/^[[:space:]]*versionName "\(.*\)"/\1/p' app/build.gradle)"
 OUT="$APP/app/build/outputs/apk/release/LangCall-$VERSION.apk"
 cp app/build/outputs/apk/release/app-release.apk "$OUT"
 
